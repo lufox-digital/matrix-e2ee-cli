@@ -129,7 +129,7 @@ impl Paths {
         let mut told = false;
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(DataDirLock { _file: file }),
+                Ok(()) => return Ok(DataDirLock { file }),
                 Err(fs::TryLockError::WouldBlock) => {}
                 Err(fs::TryLockError::Error(e)) => {
                     return Err(e).with_context(|| format!("cannot lock {}", path.display()));
@@ -151,11 +151,21 @@ impl Paths {
     }
 }
 
-/// The exclusive lock on `<data_dir>/.lock`; released when dropped (the file
-/// is closed) or when the process ends.
+/// The exclusive lock on `<data_dir>/.lock`; released when dropped or when
+/// the process ends.
 #[derive(Debug)]
 pub struct DataDirLock {
-    _file: fs::File,
+    file: fs::File,
+}
+
+/// Unlocks explicitly instead of relying on the close: a child process spawned
+/// while the lock is held shares the descriptor until the child execs, and the
+/// lock lasts until the last descriptor of its open file description is
+/// closed.
+impl Drop for DataDirLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 /// What a later command needs to restore the device. Holds secrets: the
@@ -861,6 +871,25 @@ mod tests {
         assert!(err.contains("another matrix-e2ee-cli process"), "{err}");
         drop(first);
         paths.lock_within(Duration::ZERO).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn releases_the_data_dir_lock_while_a_forked_child_shares_its_descriptor() {
+        use std::os::fd::AsRawFd;
+        // A child that another test thread forks while the lock is held
+        // shares its descriptor until the child execs (O_CLOEXEC closes it
+        // only then), so closing the descriptor does not release the lock.
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            data_dir: tmp.path().join("app"),
+        };
+        let lock = paths.lock_within(Duration::ZERO).await.unwrap();
+        let child = crate::fork_test_support::ForkedChild::fork(lock.file.as_raw_fd());
+        drop(lock);
+        let again = paths.lock_within(Duration::ZERO).await;
+        drop(child);
+        again.expect("the data-dir lock outlived its drop");
     }
 
     #[test]
