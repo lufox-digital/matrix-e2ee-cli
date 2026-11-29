@@ -1715,7 +1715,7 @@ mod tests {
         // only then), so closing the descriptor does not release the lock.
         let setup = setup();
         let lock = check_daemon_lock(&setup.opts.nio_store).unwrap();
-        let child = ForkedChild::fork();
+        let child = ForkedChild::fork(lock.file.as_raw_fd());
         drop(lock);
         let again = check_daemon_lock(&setup.opts.nio_store);
         drop(child);

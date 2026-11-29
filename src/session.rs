@@ -876,6 +876,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn releases_the_data_dir_lock_while_a_forked_child_shares_its_descriptor() {
+        use std::os::fd::AsRawFd;
         // A child that another test thread forks while the lock is held
         // shares its descriptor until the child execs (O_CLOEXEC closes it
         // only then), so closing the descriptor does not release the lock.
@@ -884,7 +885,7 @@ mod tests {
             data_dir: tmp.path().join("app"),
         };
         let lock = paths.lock_within(Duration::ZERO).await.unwrap();
-        let child = crate::fork_test_support::ForkedChild::fork();
+        let child = crate::fork_test_support::ForkedChild::fork(lock.file.as_raw_fd());
         drop(lock);
         let again = paths.lock_within(Duration::ZERO).await;
         drop(child);
