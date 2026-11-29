@@ -2,10 +2,13 @@
 //! room key of the server-side key backup, for joined and left rooms alike.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::pin::pin;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use futures_util::{FutureExt, StreamExt};
+use matrix_sdk::config::RequestConfig;
 use matrix_sdk::ruma::OwnedRoomId;
 use matrix_sdk::ruma::api::client::backup::{get_backup_keys, get_latest_backup_info};
 use matrix_sdk::{Client, EncryptionState};
@@ -55,26 +58,35 @@ pub async fn run() -> Result<()> {
     }
 
     let summary = import_room_keys(&client).await;
+    let enabled = backups.are_enabled().await;
+    report(&summary, enabled, &mut std::io::stdout().lock())
+}
+
+/// Print SUMMARY to OUT, and fail when the backup could not be listed or a
+/// room's keys could not be downloaded.
+fn report(summary: &Summary, backup_enabled: bool, out: &mut impl Write) -> Result<()> {
     // Ok also when the backup holds no keys for a room: count rooms checked.
-    println!(
+    writeln!(
+        out,
         "Key backup checked for {} encrypted room(s); the keys found there were imported.",
         summary.checked
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "Room keys imported: {} new in {} joined room(s), {} new in {} other room(s) (left or never joined).",
         summary.joined.keys, summary.joined.rooms, summary.other.keys, summary.other.rooms
-    );
+    )?;
     if let Some((keys, rooms)) = summary.held {
-        println!("The key backup holds {keys} room key(s) for {rooms} room(s).");
+        writeln!(
+            out,
+            "The key backup holds {keys} room key(s) for {rooms} room(s)."
+        )?;
     }
-    println!(
+    writeln!(
+        out,
         "Key backup enabled: {}",
-        if backups.are_enabled().await {
-            "yes"
-        } else {
-            "no"
-        }
-    );
+        if backup_enabled { "yes" } else { "no" }
+    )?;
     if let Some(err) = &summary.listing_failed {
         bail!(
             "cannot list the key backup, so only the joined encrypted rooms were checked: {err}{}",
@@ -189,6 +201,9 @@ pub(crate) async fn import_room_keys(client: &Client) -> Summary {
     summary
 }
 
+/// How long the download of the whole key backup may take.
+const LISTING_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// The rooms of the current key backup, each with the number of its keys.
 async fn list_backup(client: &Client) -> Result<BTreeMap<OwnedRoomId, usize>> {
     let version = client
@@ -196,8 +211,10 @@ async fn list_backup(client: &Client) -> Result<BTreeMap<OwnedRoomId, usize>> {
         .await
         .context("reading the backup version")?
         .version;
+    // One response holds the whole backup: more than the default 30 s.
     let response = client
         .send(get_backup_keys::v3::Request::new(version))
+        .with_request_config(RequestConfig::new().timeout(LISTING_TIMEOUT))
         .await
         .context("downloading the key backup")?;
     Ok(response
@@ -355,5 +372,65 @@ mod tests {
         assert_eq!(summary.joined, Imported { rooms: 1, keys: 1 });
         assert_eq!(summary.other, Imported::default());
         assert_eq!(summary.held, None);
+    }
+    fn report_text(summary: &Summary) -> (Result<()>, String) {
+        let mut out = Vec::new();
+        let result = report(summary, true, &mut out);
+        (result, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn report_prints_the_counts_and_succeeds() {
+        let summary = Summary {
+            checked: 3,
+            joined: Imported { rooms: 2, keys: 5 },
+            other: Imported { rooms: 1, keys: 4 },
+            held: Some((9, 3)),
+            ..Summary::default()
+        };
+        let (result, out) = report_text(&summary);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            out,
+            "Key backup checked for 3 encrypted room(s); the keys found there were imported.\n\
+             Room keys imported: 5 new in 2 joined room(s), 4 new in 1 other room(s) (left or never joined).\n\
+             The key backup holds 9 room key(s) for 3 room(s).\n\
+             Key backup enabled: yes\n"
+        );
+    }
+
+    #[test]
+    fn report_fails_when_the_backup_could_not_be_listed() {
+        let summary = Summary {
+            checked: 1,
+            joined: Imported { rooms: 1, keys: 1 },
+            listing_failed: Some("downloading the key backup: timed out".into()),
+            ..Summary::default()
+        };
+        let (result, out) = report_text(&summary);
+        let err = result.expect_err("a failed listing must fail the command");
+        assert!(
+            err.to_string().contains("cannot list the key backup")
+                && err.to_string().contains("timed out"),
+            "{err}"
+        );
+        assert!(!out.contains("The key backup holds"), "{out}");
+        assert!(out.contains("1 new in 1 joined room(s)"), "{out}");
+    }
+
+    #[test]
+    fn report_fails_when_a_room_download_failed() {
+        let summary = Summary {
+            held: Some((2, 2)),
+            failed: vec!["!r:example.org: boom".into()],
+            ..Summary::default()
+        };
+        let (result, _) = report_text(&summary);
+        let err = result.expect_err("a failed room must fail the command");
+        assert!(
+            err.to_string()
+                .contains("key download failed for 1 room(s): !r:example.org: boom"),
+            "{err}"
+        );
     }
 }
