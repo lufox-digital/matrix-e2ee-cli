@@ -178,7 +178,18 @@ pub struct NioStore {
 /// it (`open(path, "a+")`: create, never truncate), mode 0600, so that the
 /// lock is held in every case.
 struct DaemonLockCheck {
-    _file: File,
+    file: File,
+}
+
+/// Unlocks explicitly instead of relying on the close: a child process forked
+/// while the lock is held shares the descriptor until the child execs
+/// (`O_CLOEXEC` closes it only then), and a flock lasts until the last
+/// descriptor of its open file description is closed.
+impl Drop for DaemonLockCheck {
+    fn drop(&mut self) {
+        // SAFETY: flock on the valid descriptor this struct owns.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 fn check_daemon_lock(store: &Path) -> Result<DaemonLockCheck> {
@@ -220,7 +231,7 @@ fn check_daemon_lock(store: &Path) -> Result<DaemonLockCheck> {
         }
         return Err(err).with_context(|| format!("cannot check the lock {}", path.display()));
     }
-    Ok(DaemonLockCheck { _file: file })
+    Ok(DaemonLockCheck { file })
 }
 
 fn blob_text(bytes: Vec<u8>, what: &str) -> Result<String> {
@@ -1113,6 +1124,7 @@ pub async fn run(store: Option<PathBuf>, yes: bool, check_online: bool) -> Resul
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::fork_test_support::ForkedChild;
     use crate::session::read_session;
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
@@ -1417,7 +1429,11 @@ mod tests {
         assert_nothing_created(&setup);
         assert_eq!(snapshot(&setup.opts.nio_store), before);
 
-        // Released, the same lock file no longer stands in the way.
+        // Released, the same lock file no longer stands in the way. Unlocked
+        // explicitly: a child that another test thread forks meanwhile shares
+        // the descriptor until it execs, so closing it may not release the lock.
+        // SAFETY: flock on a valid descriptor.
+        assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_UN) }, 0);
         drop(holder);
         run(&setup).await.0.unwrap();
         // An existing lock file is neither truncated nor otherwise changed.
@@ -1690,6 +1706,20 @@ mod tests {
         assert!(err.to_string().contains("is in use"), "{err}");
         drop(first);
         check_daemon_lock(&setup.opts.nio_store).unwrap();
+    }
+
+    #[test]
+    fn releases_the_store_lock_while_a_forked_child_shares_its_descriptor() {
+        // A child that another test thread forks while the lock is held
+        // shares its descriptor until the child execs (O_CLOEXEC closes it
+        // only then), so closing the descriptor does not release the lock.
+        let setup = setup();
+        let lock = check_daemon_lock(&setup.opts.nio_store).unwrap();
+        let child = ForkedChild::fork();
+        drop(lock);
+        let again = check_daemon_lock(&setup.opts.nio_store);
+        drop(child);
+        again.expect("the store lock outlived its drop");
     }
 
     #[tokio::test]

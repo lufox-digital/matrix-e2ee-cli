@@ -9,6 +9,8 @@ mod config;
 mod daemon_client;
 #[cfg(all(test, unix))]
 mod daemon_test_support;
+#[cfg(all(test, unix))]
+mod fork_test_support;
 mod formatting;
 #[cfg(test)]
 mod mock_homeserver;
