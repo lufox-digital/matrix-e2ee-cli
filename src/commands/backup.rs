@@ -75,6 +75,20 @@ pub async fn run() -> Result<()> {
             "no"
         }
     );
+    if let Some(err) = &summary.listing_failed {
+        bail!(
+            "cannot list the key backup, so only the joined encrypted rooms were checked: {err}{}",
+            if summary.failed.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; key download also failed for {} room(s): {}",
+                    summary.failed.len(),
+                    summary.failed.join("; ")
+                )
+            }
+        );
+    }
     if !summary.failed.is_empty() {
         bail!(
             "key download failed for {} room(s): {}",
@@ -101,7 +115,9 @@ pub(crate) struct Summary {
     pub other: Imported,
     /// Room keys and rooms the backup holds, when it could be listed.
     pub held: Option<(usize, usize)>,
-    /// One line per room (or for the listing) that failed.
+    /// Why the backup could not be listed (only joined rooms were checked).
+    pub listing_failed: Option<String>,
+    /// One line per room that failed.
     pub failed: Vec<String>,
 }
 
@@ -129,9 +145,7 @@ pub(crate) async fn import_room_keys(client: &Client) -> Summary {
             held.into_keys().collect()
         }
         Err(err) => {
-            summary
-                .failed
-                .push(format!("listing the key backup: {err:#}"));
+            summary.listing_failed = Some(format!("{err:#}"));
             let mut rooms = Vec::new();
             for room in client.joined_rooms() {
                 // As read and send do: ask the server when the state is not
@@ -196,19 +210,20 @@ async fn list_backup(client: &Client) -> Result<BTreeMap<OwnedRoomId, usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::send::tests::room_server;
+    use crate::commands::sync_once;
     use crate::mock_homeserver::MockHomeserver;
     use matrix_sdk::ruma::{RoomId, UserId};
     use matrix_sdk_base::crypto::backups::MegolmV1BackupKey;
     use matrix_sdk_base::crypto::{EncryptionSettings, OlmMachine};
     use serde_json::{Value, json};
 
-    /// The backup holds the key of a room this account is not joined to (it
-    /// left, or never joined on this device): the key is imported anyway.
-    #[tokio::test]
-    async fn imports_the_keys_of_a_room_the_account_is_not_joined_to() {
+    /// A client of @me:example.org joined to the encrypted room
+    /// !r:example.org, with a new key backup, and the backup's content: one
+    /// room key of !r:example.org and one of !left:example.org, a room the
+    /// client is not joined to. Returns the backup's `rooms` object.
+    async fn client_and_backup(server: &MockHomeserver) -> (Client, Value) {
         let me = UserId::parse("@me:example.org").unwrap();
-        let left = RoomId::parse("!left:example.org").unwrap();
-        let server = MockHomeserver::start();
         server
             .route(
                 "POST",
@@ -223,6 +238,7 @@ mod tests {
                 r#"{"count": 0, "etag": "0"}"#,
             );
         let client = server.client(me.as_str()).await;
+        sync_once(&client).await.unwrap();
         client
             .encryption()
             .wait_for_e2ee_initialization_tasks()
@@ -236,13 +252,19 @@ mod tests {
             .expect("a new backup version");
         let public_key = created["auth_data"]["public_key"].as_str().unwrap();
 
-        // Another device of ours, which took part in the room and backed up
-        // its room key, encrypted to the backup's public key.
+        // Another device of ours, which took part in both rooms and backed up
+        // their room keys, encrypted to the backup's public key.
         let other = OlmMachine::new(&me, "OTHER".into()).await;
-        other
-            .share_room_key(&left, std::iter::empty(), EncryptionSettings::default())
-            .await
-            .unwrap();
+        for room in ["!r:example.org", "!left:example.org"] {
+            other
+                .share_room_key(
+                    &RoomId::parse(room).unwrap(),
+                    std::iter::empty(),
+                    EncryptionSettings::default(),
+                )
+                .await
+                .unwrap();
+        }
         let backup_key = MegolmV1BackupKey::from_base64(public_key).unwrap();
         backup_key.set_version("1".into());
         other
@@ -255,44 +277,83 @@ mod tests {
             .backup()
             .await
             .unwrap()
-            .expect("a room key to back up");
+            .expect("room keys to back up");
         let rooms = serde_json::to_value(&request.rooms).unwrap();
-        let room_backup = rooms[left.as_str()].clone();
-        assert_eq!(room_backup["sessions"].as_object().unwrap().len(), 1);
+        assert_eq!(rooms.as_object().unwrap().len(), 2, "{rooms}");
 
         let version = json!({"algorithm": created["algorithm"], "auth_data": created["auth_data"],
-            "count": 1, "etag": "1", "version": "1"});
-        server
-            .route(
+            "count": 2, "etag": "2", "version": "1"});
+        server.route(
+            "GET",
+            "/_matrix/client/v3/room_keys/version",
+            200,
+            &version.to_string(),
+        );
+        // Per room first: the routes match by path prefix, the first one wins.
+        for (room_id, room_backup) in rooms.as_object().unwrap() {
+            server.route(
                 "GET",
-                "/_matrix/client/v3/room_keys/version",
-                200,
-                &version.to_string(),
-            )
-            .route(
-                "GET",
-                &format!("/_matrix/client/v3/room_keys/keys/{left}"),
+                &format!("/_matrix/client/v3/room_keys/keys/{room_id}"),
                 200,
                 &room_backup.to_string(),
-            )
-            .route(
-                "GET",
-                "/_matrix/client/v3/room_keys/keys",
-                200,
-                &json!({ "rooms": rooms }).to_string(),
             );
-        assert!(client.joined_rooms().is_empty());
+        }
+        let joined: Vec<_> = client
+            .joined_rooms()
+            .iter()
+            .map(|r| r.room_id().to_owned())
+            .collect();
+        assert_eq!(joined, ["!r:example.org"]);
+        (client, rooms)
+    }
+
+    /// The backup holds the key of a room this account is not joined to (it
+    /// left, or never joined on this device): the key is imported anyway,
+    /// and counted apart from the joined room's.
+    #[tokio::test]
+    async fn imports_the_keys_of_a_room_the_account_is_not_joined_to() {
+        let server = room_server(true);
+        let (client, rooms) = client_and_backup(&server).await;
+        server.route(
+            "GET",
+            "/_matrix/client/v3/room_keys/keys",
+            200,
+            &json!({ "rooms": rooms }).to_string(),
+        );
 
         let summary = import_room_keys(&client).await;
         assert!(summary.failed.is_empty(), "{:?}", summary.failed);
+        assert_eq!(summary.listing_failed, None);
+        assert_eq!(summary.joined, Imported { rooms: 1, keys: 1 });
         assert_eq!(summary.other, Imported { rooms: 1, keys: 1 });
-        assert_eq!(summary.joined, Imported::default());
-        assert_eq!(summary.held, Some((1, 1)));
-        assert_eq!(summary.checked, 1);
+        assert_eq!(summary.held, Some((2, 2)));
+        assert_eq!(summary.checked, 2);
 
-        // The key is in the store now: a second run imports nothing new.
+        // The keys are in the store now: a second run imports nothing new.
         let again = import_room_keys(&client).await;
         assert!(again.failed.is_empty(), "{:?}", again.failed);
+        assert_eq!(again.joined, Imported { rooms: 1, keys: 0 });
         assert_eq!(again.other, Imported { rooms: 1, keys: 0 });
+    }
+
+    /// When the backup cannot be listed, the joined encrypted rooms are still
+    /// downloaded, and the failure is reported.
+    #[tokio::test]
+    async fn a_failed_listing_still_restores_the_joined_rooms() {
+        let server = room_server(true);
+        let (client, _) = client_and_backup(&server).await;
+        server.route(
+            "GET",
+            "/_matrix/client/v3/room_keys/keys",
+            403,
+            r#"{"errcode": "M_FORBIDDEN", "error": "no"}"#,
+        );
+
+        let summary = import_room_keys(&client).await;
+        assert!(summary.listing_failed.is_some());
+        assert!(summary.failed.is_empty(), "{:?}", summary.failed);
+        assert_eq!(summary.joined, Imported { rooms: 1, keys: 1 });
+        assert_eq!(summary.other, Imported::default());
+        assert_eq!(summary.held, None);
     }
 }
