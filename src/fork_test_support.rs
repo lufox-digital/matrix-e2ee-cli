@@ -45,12 +45,23 @@ impl ForkedChild {
         // The child closes its copy of the write end with all the others; the
         // end of file on the read end tells that the child is done closing.
         let mut done = [0; 2];
-        // SAFETY: pipe writes two descriptors into the array.
-        assert_eq!(unsafe { libc::pipe(done.as_mut_ptr()) }, 0);
-        for fd in done {
-            // SAFETY: fcntl on a descriptor just created. Close-on-exec keeps
-            // processes that other tests spawn from holding the write end.
-            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        // Close-on-exec keeps processes that other tests spawn from holding
+        // the write end, which would keep the read below from ending. pipe2
+        // sets it atomically; elsewhere it is set right after the pipe.
+        #[cfg(target_os = "linux")]
+        // SAFETY: pipe2 writes two descriptors into the array.
+        assert_eq!(
+            unsafe { libc::pipe2(done.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        #[cfg(not(target_os = "linux"))]
+        {
+            // SAFETY: pipe writes two descriptors into the array.
+            assert_eq!(unsafe { libc::pipe(done.as_mut_ptr()) }, 0);
+            for fd in done {
+                // SAFETY: fcntl on a descriptor just created.
+                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            }
         }
         // SAFETY: the child calls only alarm, close, syscall(close_range) and
         // pause, which are async-signal-safe, so forking a multi-threaded
