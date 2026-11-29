@@ -72,7 +72,7 @@ impl ForkedChild {
             // SAFETY: see above; the descriptors closed are the child's copies.
             unsafe {
                 libc::alarm(60);
-                close_all_but(keep, end);
+                close_all_but(keep, done[1], end);
                 loop {
                     libc::pause();
                 }
@@ -92,30 +92,47 @@ impl ForkedChild {
     }
 }
 
-/// Closes every descriptor above 2 except `keep`. Async-signal-safe.
+/// Closes every descriptor above 2 except `keep` and `last`, then `last`.
+/// Async-signal-safe.
+///
+/// `last` is the write end of the pipe whose end of file tells the parent
+/// that the sweep is done, so it is closed only after all the others.
 ///
 /// # Safety
 ///
 /// Only for the child right after the fork: it closes descriptors that other
 /// code may still use.
-unsafe fn close_all_but(keep: RawFd, end: RawFd) {
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: close_range takes plain integers; failure (an old kernel)
-        // falls through to the loop.
-        let range = |first: RawFd, last: libc::c_uint| unsafe {
-            libc::syscall(libc::SYS_close_range, first as libc::c_uint, last, 0) == 0
-        };
-        let below = keep == 3 || range(3, (keep - 1) as libc::c_uint);
-        if below && range(keep + 1, libc::c_uint::MAX) {
-            return;
+unsafe fn close_all_but(keep: RawFd, last: RawFd, end: RawFd) {
+    let (low, high) = if keep < last {
+        (keep, last)
+    } else {
+        (last, keep)
+    };
+    // SAFETY: see the function's contract.
+    unsafe {
+        #[cfg(target_os = "linux")]
+        {
+            // close_range takes plain integers; failure (an old kernel) falls
+            // through to the loop, which closes what is left.
+            let range = |first: RawFd, last: libc::c_uint| {
+                first as libc::c_uint > last
+                    || libc::syscall(libc::SYS_close_range, first as libc::c_uint, last, 0) == 0
+            };
+            let swept = range(3, (low - 1) as libc::c_uint)
+                && range(low + 1, (high - 1) as libc::c_uint)
+                && range(high + 1, libc::c_uint::MAX);
+            if swept {
+                libc::close(last);
+                return;
+            }
         }
-    }
-    for fd in 3..end {
-        if fd != keep {
-            // SAFETY: close on any integer only fails with EBADF.
-            unsafe { libc::close(fd) };
+        for fd in 3..end {
+            if fd != keep && fd != last {
+                // close on any integer only fails with EBADF.
+                libc::close(fd);
+            }
         }
+        libc::close(last);
     }
 }
 
