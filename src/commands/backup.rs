@@ -101,6 +101,9 @@ fn report(summary: &Summary, backup_enabled: bool, out: &mut impl Write) -> Resu
             }
         );
     }
+    if let Some(err) = &summary.version_changed {
+        bail!("{err}");
+    }
     if !summary.failed.is_empty() {
         bail!(
             "key download failed for {} room(s): {}",
@@ -129,6 +132,9 @@ pub(crate) struct Summary {
     pub held: Option<(usize, usize)>,
     /// Why the backup could not be listed (only joined rooms were checked).
     pub listing_failed: Option<String>,
+    /// The listed backup version was replaced during the run, or could not
+    /// be read again: the rooms listed may not be the rooms downloaded.
+    pub version_changed: Option<String>,
     /// One line per room that failed.
     pub failed: Vec<String>,
 }
@@ -142,6 +148,11 @@ pub(crate) struct Summary {
 /// listed with one `GET /room_keys/keys`, and each of its rooms is
 /// downloaded and imported with `Backups::download_room_keys_for_room`. When
 /// the listing fails, the joined encrypted rooms are downloaded as before.
+///
+/// The listing reads the server's current backup version, while each room
+/// download uses the version matrix-sdk stored when the backup was enabled;
+/// matrix-sdk 0.20 does not expose the stored one. So the current version is
+/// read again after the downloads, and a change is reported as a failure.
 pub(crate) async fn import_room_keys(client: &Client) -> Summary {
     let backups = client.encryption().backups();
     let joined: BTreeSet<OwnedRoomId> = client
@@ -151,8 +162,10 @@ pub(crate) async fn import_room_keys(client: &Client) -> Summary {
         .collect();
     let mut summary = Summary::default();
 
+    let mut listed_version = None;
     let rooms: Vec<OwnedRoomId> = match list_backup(client).await {
-        Ok(held) => {
+        Ok((version, held)) => {
+            listed_version = Some(version);
             summary.held = Some((held.values().sum(), held.len()));
             held.into_keys().collect()
         }
@@ -198,30 +211,48 @@ pub(crate) async fn import_room_keys(client: &Client) -> Summary {
         kind.rooms += 1;
         kind.keys += keys;
     }
+    if let Some(listed) = listed_version {
+        summary.version_changed = match current_backup_version(client).await {
+            Ok(now) if now == listed => None,
+            Ok(now) => Some(format!(
+                "the key backup version changed from {listed} to {now} during the run, so the rooms listed may not be the rooms of the backup this device uses; run backup-restore again"
+            )),
+            Err(err) => Some(format!(
+                "cannot check that the key backup version stayed {listed}: {err:#}"
+            )),
+        };
+    }
     summary
+}
+
+/// The version of the server's current key backup.
+async fn current_backup_version(client: &Client) -> Result<String> {
+    Ok(client
+        .send(get_latest_backup_info::v3::Request::new())
+        .await
+        .context("reading the backup version")?
+        .version)
 }
 
 /// How long the download of the whole key backup may take.
 const LISTING_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// The rooms of the current key backup, each with the number of its keys.
-async fn list_backup(client: &Client) -> Result<BTreeMap<OwnedRoomId, usize>> {
-    let version = client
-        .send(get_latest_backup_info::v3::Request::new())
-        .await
-        .context("reading the backup version")?
-        .version;
+/// The version of the current key backup, and its rooms, each with the
+/// number of its keys.
+async fn list_backup(client: &Client) -> Result<(String, BTreeMap<OwnedRoomId, usize>)> {
+    let version = current_backup_version(client).await?;
     // One response holds the whole backup: more than the default 30 s.
     let response = client
-        .send(get_backup_keys::v3::Request::new(version))
+        .send(get_backup_keys::v3::Request::new(version.clone()))
         .with_request_config(RequestConfig::new().timeout(LISTING_TIMEOUT))
         .await
         .context("downloading the key backup")?;
-    Ok(response
+    let rooms = response
         .rooms
         .into_iter()
         .map(|(room_id, backup)| (room_id, backup.sessions.len()))
-        .collect())
+        .collect();
+    Ok((version, rooms))
 }
 
 #[cfg(test)]
@@ -341,6 +372,7 @@ mod tests {
         let summary = import_room_keys(&client).await;
         assert!(summary.failed.is_empty(), "{:?}", summary.failed);
         assert_eq!(summary.listing_failed, None);
+        assert_eq!(summary.version_changed, None);
         assert_eq!(summary.joined, Imported { rooms: 1, keys: 1 });
         assert_eq!(summary.other, Imported { rooms: 1, keys: 1 });
         assert_eq!(summary.held, Some((2, 2)));
@@ -373,6 +405,41 @@ mod tests {
         assert_eq!(summary.other, Imported::default());
         assert_eq!(summary.held, None);
     }
+
+    /// Another device replaces the backup version while the rooms are
+    /// downloaded: the run fails instead of reporting success.
+    #[tokio::test]
+    async fn a_backup_version_replaced_during_the_run_fails_it() {
+        let server = room_server(true);
+        let (client, rooms) = client_and_backup(&server).await;
+        server
+            .route(
+                "GET",
+                "/_matrix/client/v3/room_keys/keys",
+                200,
+                &json!({ "rooms": rooms }).to_string(),
+            )
+            .route_once_after(
+                "GET",
+                "/_matrix/client/v3/room_keys/version",
+                "/_matrix/client/v3/room_keys/keys/",
+                r#"{"algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
+                    "auth_data": {"public_key": "x"}, "count": 0, "etag": "0", "version": "2"}"#,
+                Duration::ZERO,
+            );
+
+        let summary = import_room_keys(&client).await;
+        assert!(summary.failed.is_empty(), "{:?}", summary.failed);
+        let err = summary
+            .version_changed
+            .as_deref()
+            .expect("the replaced version must be reported");
+        assert!(err.contains("from 1 to 2"), "{err}");
+        let mut out = Vec::new();
+        let result = report(&summary, true, &mut out);
+        assert!(result.is_err(), "{}", String::from_utf8_lossy(&out));
+    }
+
     fn report_text(summary: &Summary) -> (Result<()>, String) {
         let mut out = Vec::new();
         let result = report(summary, true, &mut out);
