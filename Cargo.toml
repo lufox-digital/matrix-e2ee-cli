@@ -4,7 +4,7 @@ version = "0.4.0"
 edition = "2024"
 license = "MIT"
 description = "End-to-end encrypted Matrix messaging from the command line, built on matrix-sdk"
-repository = "https://github.com/netresearch/matrix-e2ee-cli"
+repository = "https://github.com/lufox-digital/matrix-e2ee-cli"
 publish = false
 
 [dependencies]
