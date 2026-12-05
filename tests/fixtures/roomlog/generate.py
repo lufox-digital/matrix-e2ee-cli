@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: Netresearch DTT GmbH
+# SPDX-FileCopyrightText: Lufox Digital GmbH
 """Write expected.json: records as the matrix-skill's roomlog.py builds them,
 for the record-shape test in src/roomlog.rs. Only the records: the file
 names, the room pages and the gap records are matrix-e2ee-cli's own format

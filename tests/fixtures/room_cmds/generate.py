@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: Netresearch DTT GmbH
+# SPDX-FileCopyrightText: Lufox Digital GmbH
 """Write expected.json: what the matrix-skill's room scripts print, for the
 differential tests of rooms, resolve, create-room, invite and power-level.
 
