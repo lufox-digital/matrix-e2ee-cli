@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: Netresearch DTT GmbH
+# SPDX-FileCopyrightText: Lufox Digital GmbH
 """Write expected.json: Matrix HTML as the matrix-skill's formatting.py
 renders it, for the differential test in src/formatting.rs.
 
