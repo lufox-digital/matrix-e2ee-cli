@@ -274,7 +274,7 @@ pub struct ReactArgs {
     #[arg(
         value_name = "KEY",
         required_unless_present = "list",
-        conflicts_with = "list"
+        conflicts_with_all = ["list", "all_senders"]
     )]
     pub keys: Vec<String>,
     /// Remove your own KEY reactions instead of adding them.
@@ -287,6 +287,13 @@ pub struct ReactArgs {
     /// List your own reactions on the event (key and reaction event id).
     #[arg(long)]
     pub list: bool,
+    /// With --list: list the reactions of every member instead of your own
+    /// (sender, key and reaction event id); --json adds "undecryptable",
+    /// the number of annotations this device cannot decrypt, which may be
+    /// reactions too. Without --list, KEY is
+    /// required and conflicts with this flag, so it never stands alone.
+    #[arg(long)]
+    pub all_senders: bool,
     /// Accepted for callers of matrix-react.py; has no effect: reactions
     /// are sent unencrypted, so no room key is shared with any device.
     #[arg(long)]
@@ -718,6 +725,23 @@ mod tests {
         assert!(parse(&["--list", "--request", "D"]).is_err());
         assert!(parse(&["--json"]).is_err(), "--json only with --list");
         assert!(parse(&["--listen", "--json"]).is_err());
+    }
+
+    #[test]
+    fn react_all_senders_needs_list() {
+        let parse = |a: &[&str]| Cli::try_parse_from([&["m", "react", "r", "$e"][..], a].concat());
+        let Command::React(args) = parse(&["--list", "--all-senders"]).unwrap().command else {
+            panic!("not react")
+        };
+        assert!(args.list && args.all_senders);
+        let Command::React(args) = parse(&["--list"]).unwrap().command else {
+            panic!("not react")
+        };
+        assert!(!args.all_senders);
+        assert!(parse(&["--all-senders"]).is_err());
+        assert!(parse(&["✅", "--all-senders"]).is_err());
+        assert!(parse(&["✅", "--remove", "--all-senders"]).is_err());
+        assert!(parse(&["✅", "--replace", "▶️", "--all-senders"]).is_err());
     }
 
     #[test]
