@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-09
+
+A listing of every member's reactions on an event, so a caller such as the matrix-skill can see who else set a status reaction, and two fixes: `backup-restore` restores the room keys of left rooms, and the data-directory lock is released explicitly. The listing through a running watch daemon has not run against a homeserver yet.
+
+### Added
+
+- `react --list --all-senders` lists the live reactions of every member on an event: sender, key and reaction event id per line, or `{"reactions": [{"sender", "key", "event_id"}], "undecryptable": N}` with `--json`, where N counts the annotations this device cannot decrypt, which may be reactions too. A watch daemon started from 0.4.0 or earlier ignores the flag; the command then stops and asks for a daemon restart instead of listing only the caller's own reactions ([#24](https://github.com/lufox-digital/matrix-e2ee-cli/pull/24)).
+
+### Fixed
+
+- `backup-restore` imports the room keys of every room the server-side key backup holds, left rooms included, instead of only the joined encrypted rooms. It reports the new keys and the backup's totals, reports a failed backup listing apart from room failures, and exits non-zero when the backup version changes during the run ([#19](https://github.com/lufox-digital/matrix-e2ee-cli/pull/19)).
+- The `migrate-nio` store lock and the data-directory lock are released with an explicit unlock when their guard is dropped, so a child process forked at that moment can no longer keep the lock held ([#20](https://github.com/lufox-digital/matrix-e2ee-cli/pull/20)).
+
 ## [0.4.0] - 2026-11-28
 
 Commands that let the matrix-skill run every script through this tool's one session, a plaintext send for bots that cannot decrypt, and reads while the watch daemon runs. The new room commands that write (`create-room`, `invite`, `power-level --set`) have not run against a homeserver yet.
@@ -64,6 +77,8 @@ First release: an end-to-end encrypted Matrix command-line client on matrix-sdk 
 - `migrate-nio` (Linux and macOS): takes over the matrix-skill's matrix-nio 0.25.2 device with its keys, sessions and local trust ([#3](https://github.com/netresearch/matrix-e2ee-cli/pull/3)).
 - Release binaries for x86_64 and aarch64 Linux (static musl), aarch64 and x86_64 macOS and x86_64 Windows, with `SHA256SUMS` and build provenance ([#1](https://github.com/netresearch/matrix-e2ee-cli/pull/1)).
 
+[0.4.1]: https://github.com/lufox-digital/matrix-e2ee-cli/releases/tag/v0.4.1
+[0.4.0]: https://github.com/lufox-digital/matrix-e2ee-cli/releases/tag/v0.4.0
 [0.3.0]: https://github.com/netresearch/matrix-e2ee-cli/releases/tag/v0.3.0
 [0.2.0]: https://github.com/netresearch/matrix-e2ee-cli/releases/tag/v0.2.0
 [0.1.0]: https://github.com/netresearch/matrix-e2ee-cli/releases/tag/v0.1.0
