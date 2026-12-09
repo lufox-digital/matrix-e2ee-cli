@@ -10,6 +10,10 @@
 //! (`/relations/{event}/m.annotation`), so the caller never needs a
 //! reaction's event id. Only events known to be `m.reaction` are listed or
 //! removed; an annotation this device cannot decrypt is skipped and counted.
+//!
+//! `--list --all-senders` lists the reactions of every member on the event
+//! (sender, key, reaction event id), so a caller can see who else set a
+//! status reaction.
 
 use std::collections::BTreeSet;
 
@@ -35,6 +39,14 @@ const MAX_PAGES: usize = 50;
 /// One live reaction of the user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnReaction {
+    pub key: String,
+    pub event_id: String,
+}
+
+/// One live reaction of any member (`--list --all-senders`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reaction {
+    pub sender: String,
     pub key: String,
     pub event_id: String,
 }
@@ -118,7 +130,7 @@ pub async fn run(args: ReactArgs) -> Result<()> {
     }
     let skipped: usize = outcomes.iter().map(|o| o.skipped_unconfirmed).sum();
     if skipped > 0 {
-        eprintln!("{}", skipped_note(skipped));
+        eprintln!("{}", skipped_note(skipped, args.all_senders));
     }
     for line in render(&args, &outcomes)? {
         println!("{line}");
@@ -162,6 +174,30 @@ pub fn applied_note(done: &[String]) -> Option<String> {
 /// The stdout lines for the outcomes, one outcome per KEY in argument
 /// order, as matrix-react.py prints them.
 pub fn render(args: &ReactArgs, outcomes: &[ReactOutcome]) -> Result<Vec<String>> {
+    if args.list && args.all_senders {
+        // A watch daemon of 0.4.0 or earlier ignores all_senders and answers
+        // with the user's own reactions: never pass that off as everyone's.
+        let found = outcomes
+            .first()
+            .and_then(|o| o.all_reactions.clone())
+            .context(
+                "the answer lists no reactions of other senders: the watch daemon is older than this command; restart it",
+            )?;
+        if args.json {
+            return Ok(vec![json_line(&json!({"reactions": found}))?]);
+        }
+        return Ok(found
+            .iter()
+            .map(|r| {
+                format!(
+                    "{}\t{}\t{}",
+                    term(&r.sender),
+                    term(&r.key),
+                    term(&r.event_id)
+                )
+            })
+            .collect());
+    }
     if args.list {
         let found = outcomes
             .first()
@@ -227,7 +263,7 @@ fn removed_keys(outcome: &ReactOutcome) -> Vec<String> {
 /// Without `--list`, `--remove` and `--replace` each is matrix-watchd.py's
 /// "react" (`room`, `event_id`, `key`); those three options travel as the
 /// extra fields `list`, `remove` and `replace`, which only this tool's
-/// daemon reads. `replace` goes with the last KEY only and leaves out the
+/// daemon reads; so does `all_senders` with `list`. `replace` goes with the last KEY only and leaves out the
 /// keys being set, so an earlier failure removes nothing and a key that is
 /// both set and replaced is kept. Every key is checked as [`parse_mode`]
 /// checks it before anything is sent.
@@ -236,6 +272,9 @@ pub fn requests_for(args: &ReactArgs) -> Result<Vec<Value>> {
     if args.list {
         let mut request = base;
         request["list"] = json!(true);
+        if args.all_senders {
+            request["all_senders"] = json!(true);
+        }
         return Ok(vec![request]);
     }
     if args.keys.is_empty() {
@@ -288,13 +327,17 @@ fn mode_of(request: &Value) -> Result<(String, Mode)> {
 }
 
 /// What a reaction request is reported as, on the direct path and in the
-/// daemon's answer: `reactions` for a list, the rest otherwise.
-/// `skipped_unconfirmed` counts the annotations of the user this device
-/// cannot decrypt (listed: all of them; otherwise those with a key to drop).
+/// daemon's answer: `reactions` for a list, `all_reactions` for a list of
+/// all senders, the rest otherwise.
+/// `skipped_unconfirmed` counts the annotations this device cannot decrypt:
+/// the user's own (listed: all of them; otherwise those with a key to
+/// drop), or everyone's for a list of all senders.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReactOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reactions: Option<Vec<OwnReaction>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_reactions: Option<Vec<Reaction>>,
     #[serde(default)]
     pub event_id: Option<String>,
     #[serde(default)]
@@ -315,6 +358,9 @@ pub async fn execute(client: &Client, request: &Value) -> Result<ReactOutcome> {
         .to_owned();
 
     if request.get("list").and_then(Value::as_bool) == Some(true) {
+        if request.get("all_senders").and_then(Value::as_bool) == Some(true) {
+            return list_all(&room, &event_id).await;
+        }
         return list(&room, &event_id, own.as_str()).await;
     }
 
@@ -346,6 +392,7 @@ pub async fn execute(client: &Client, request: &Value) -> Result<ReactOutcome> {
     .await?;
     Ok(ReactOutcome {
         reactions: None,
+        all_reactions: None,
         event_id: reaction_id,
         key: Some(key),
         removed,
@@ -358,10 +405,24 @@ async fn list(room: &Room, event_id: &EventId, own: &str) -> Result<ReactOutcome
     let lookup = own_reactions(&annotations(room, event_id).await?, own, None);
     Ok(ReactOutcome {
         reactions: Some(lookup.found),
+        all_reactions: None,
         event_id: None,
         key: None,
         removed: Vec::new(),
         skipped_unconfirmed: lookup.unconfirmed.len(),
+    })
+}
+
+/// `--list --all-senders`: every member's confirmed reactions on the event.
+async fn list_all(room: &Room, event_id: &EventId) -> Result<ReactOutcome> {
+    let (found, skipped) = all_reactions(&annotations(room, event_id).await?);
+    Ok(ReactOutcome {
+        reactions: None,
+        all_reactions: Some(found),
+        event_id: None,
+        key: None,
+        removed: Vec::new(),
+        skipped_unconfirmed: skipped,
     })
 }
 
@@ -467,7 +528,12 @@ async fn remove_reactions(
 }
 
 /// The stderr note for annotations left alone because their type is unknown.
-fn skipped_note(count: usize) -> String {
+fn skipped_note(count: usize, all_senders: bool) -> String {
+    if all_senders {
+        return format!(
+            "skipped {count} encrypted annotation(s) that this device cannot decrypt: they may not be reactions, so they are not listed (run backup-restore to import the room key)"
+        );
+    }
     format!(
         "skipped {count} encrypted annotation(s) of yours that this device cannot decrypt: they may not be reactions, so they are neither listed nor removed (run backup-restore to import the room key)"
     )
@@ -533,42 +599,78 @@ impl Lookup {
 pub fn own_reactions(events: &[Value], user_id: &str, keys: Option<&BTreeSet<String>>) -> Lookup {
     let mut lookup = Lookup::default();
     for event in events {
-        if event.get("sender").and_then(Value::as_str) != Some(user_id) {
-            continue;
-        }
-        let confirmed = match event.get("type").and_then(Value::as_str) {
-            Some("m.reaction") => true,
-            Some("m.room.encrypted") => false,
-            _ => continue,
-        };
-        if super::is_redacted(event) {
-            continue;
-        }
-        let Some(relation) = event.get("content").and_then(|c| c.get("m.relates_to")) else {
+        let Some(annotation) = live_annotation(event) else {
             continue;
         };
-        if relation.get("rel_type").and_then(Value::as_str) != Some("m.annotation") {
+        if annotation.sender != user_id {
             continue;
         }
-        let Some(key) = relation.get("key").and_then(Value::as_str) else {
-            continue;
-        };
-        if keys.is_some_and(|keys| !keys.contains(key)) {
+        if keys.is_some_and(|keys| !keys.contains(annotation.key)) {
             continue;
         }
-        let Some(event_id) = event.get("event_id").and_then(Value::as_str) else {
-            continue;
-        };
-        if confirmed {
+        if annotation.confirmed {
             lookup.found.push(OwnReaction {
-                key: key.to_owned(),
-                event_id: event_id.to_owned(),
+                key: annotation.key.to_owned(),
+                event_id: annotation.event_id.to_owned(),
             });
         } else {
-            lookup.unconfirmed.push(key.to_owned());
+            lookup.unconfirmed.push(annotation.key.to_owned());
         }
     }
     lookup
+}
+
+/// Every member's live reactions on the event, in the order the server
+/// lists them, and the number of live annotations this device cannot
+/// decrypt (not listed: they may be other events).
+pub fn all_reactions(events: &[Value]) -> (Vec<Reaction>, usize) {
+    let mut found = Vec::new();
+    let mut unconfirmed = 0;
+    for annotation in events.iter().filter_map(live_annotation) {
+        if annotation.confirmed {
+            found.push(Reaction {
+                sender: annotation.sender.to_owned(),
+                key: annotation.key.to_owned(),
+                event_id: annotation.event_id.to_owned(),
+            });
+        } else {
+            unconfirmed += 1;
+        }
+    }
+    (found, unconfirmed)
+}
+
+/// A live annotation as the server lists it.
+struct LiveAnnotation<'a> {
+    sender: &'a str,
+    key: &'a str,
+    event_id: &'a str,
+    /// An `m.reaction`; false for an annotation this device cannot decrypt.
+    confirmed: bool,
+}
+
+/// The annotation in `event`: an `m.reaction`, or an `m.room.encrypted`
+/// event (type unknown) with an `m.annotation` relation; none for a
+/// redacted event, any other type or a missing field.
+fn live_annotation(event: &Value) -> Option<LiveAnnotation<'_>> {
+    let confirmed = match event.get("type").and_then(Value::as_str)? {
+        "m.reaction" => true,
+        "m.room.encrypted" => false,
+        _ => return None,
+    };
+    if super::is_redacted(event) {
+        return None;
+    }
+    let relation = event.get("content")?.get("m.relates_to")?;
+    if relation.get("rel_type").and_then(Value::as_str) != Some("m.annotation") {
+        return None;
+    }
+    Some(LiveAnnotation {
+        sender: event.get("sender").and_then(Value::as_str)?,
+        key: relation.get("key").and_then(Value::as_str)?,
+        event_id: event.get("event_id").and_then(Value::as_str)?,
+        confirmed,
+    })
 }
 
 #[cfg(test)]
@@ -771,6 +873,7 @@ mod tests {
             remove: false,
             replace: None,
             list: false,
+            all_senders: false,
             trust_unverified_devices: false,
             quiet: false,
             json: false,
@@ -780,6 +883,7 @@ mod tests {
     fn outcome(event_id: Option<&str>, removed: &[(&str, &str)]) -> ReactOutcome {
         ReactOutcome {
             reactions: None,
+            all_reactions: None,
             event_id: event_id.map(str::to_owned),
             key: None,
             removed: removed
@@ -1025,6 +1129,144 @@ mod tests {
             serde_json::from_str::<Value>(&line).unwrap(),
             json!({"reactions": [{"key": "✅", "event_id": "$r1"}]})
         );
+    }
+
+    #[test]
+    fn all_senders_lists_every_member_s_live_reactions() {
+        let mut redacted = reaction("$r3", "@b:example.org", "✅");
+        redacted["unsigned"] = json!({"redacted_because": {}});
+        let mut reference = reaction("$r4", "@b:example.org", "✅");
+        reference["content"]["m.relates_to"]["rel_type"] = json!("m.reference");
+        let encrypted = json!({
+            "type": "m.room.encrypted", "event_id": "$r5", "sender": "@c:example.org",
+            "content": {"algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "x",
+                        "m.relates_to": {"rel_type": "m.annotation", "event_id": "$t", "key": "▶️"}}
+        });
+        let message = json!({"type": "m.room.message", "event_id": "$r6", "sender": ME,
+            "content": {"m.relates_to": {"rel_type": "m.annotation", "key": "✅"}}});
+        let events = vec![
+            reaction("$r1", ME, "▶️"),
+            reaction("$r2", "@b:example.org", "🩹"),
+            redacted,
+            reference,
+            encrypted,
+            message,
+        ];
+        let reacted = |id: &str, sender: &str, key: &str| Reaction {
+            sender: sender.into(),
+            key: key.into(),
+            event_id: id.into(),
+        };
+        assert_eq!(
+            all_reactions(&events),
+            (
+                vec![
+                    reacted("$r1", ME, "▶️"),
+                    reacted("$r2", "@b:example.org", "🩹")
+                ],
+                1
+            )
+        );
+        // The own listing of the same events is unchanged.
+        assert_eq!(
+            own_reactions(&events, ME, None).found,
+            vec![OwnReaction {
+                key: "▶️".into(),
+                event_id: "$r1".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn all_senders_travels_with_list_only() {
+        let all = ReactArgs {
+            list: true,
+            all_senders: true,
+            ..react_args(&[])
+        };
+        assert_eq!(
+            requests_for(&all).unwrap(),
+            vec![
+                json!({"op": "react", "room": "#it:netresearch.de", "event_id": "$eventId",
+                        "list": true, "all_senders": true})
+            ]
+        );
+    }
+
+    #[test]
+    fn all_senders_output() {
+        let listed = ReactOutcome {
+            all_reactions: Some(vec![
+                Reaction {
+                    sender: "@b:example.org".into(),
+                    key: "🩹".into(),
+                    event_id: "$r2".into(),
+                },
+                Reaction {
+                    sender: ME.into(),
+                    key: "▶️".into(),
+                    event_id: "$r1".into(),
+                },
+            ]),
+            ..outcome(None, &[])
+        };
+        let all = ReactArgs {
+            list: true,
+            all_senders: true,
+            ..react_args(&[])
+        };
+        assert_eq!(
+            render(&all, std::slice::from_ref(&listed)).unwrap(),
+            strs(&["@b:example.org\t🩹\t$r2", "@me:example.org\t▶️\t$r1"])
+        );
+        let json_all = ReactArgs {
+            json: true,
+            ..react_args(&[])
+        };
+        let json_all = ReactArgs {
+            list: true,
+            all_senders: true,
+            ..json_all
+        };
+        let line = render(&json_all, std::slice::from_ref(&listed))
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap(),
+            json!({"reactions": [
+                {"sender": "@b:example.org", "key": "🩹", "event_id": "$r2"},
+                {"sender": "@me:example.org", "key": "▶️", "event_id": "$r1"}
+            ]})
+        );
+        // Nobody reacted: an empty list, not an error.
+        let none = ReactOutcome {
+            all_reactions: Some(Vec::new()),
+            ..outcome(None, &[])
+        };
+        assert_eq!(
+            render(&json_all, std::slice::from_ref(&none)).unwrap(),
+            strs(&[r#"{"reactions":[]}"#])
+        );
+        // An older watch daemon answers with the own list only: an error.
+        let old_daemon: ReactOutcome =
+            serde_json::from_value(json!({"reactions": [{"key": "▶️", "event_id": "$r1"}]}))
+                .unwrap();
+        for args in [&all, &json_all] {
+            let err = render(args, std::slice::from_ref(&old_daemon))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("restart"), "{err}");
+        }
+        // The answer of the own list does not carry all_reactions.
+        let own = serde_json::to_value(outcome(None, &[])).unwrap();
+        assert!(own.get("all_reactions").is_none(), "{own}");
+    }
+
+    #[test]
+    fn the_skipped_note_names_whose_annotations() {
+        assert!(skipped_note(2, false).contains("of yours"));
+        assert!(!skipped_note(2, true).contains("of yours"));
+        assert!(skipped_note(2, true).contains("skipped 2"));
     }
 
     #[test]
