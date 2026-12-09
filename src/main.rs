@@ -288,7 +288,9 @@ pub struct ReactArgs {
     #[arg(long)]
     pub list: bool,
     /// With --list: list the reactions of every member instead of your own
-    /// (sender, key and reaction event id). Without --list, KEY is
+    /// (sender, key and reaction event id); --json adds "undecryptable",
+    /// the number of annotations this device cannot decrypt, which may be
+    /// reactions too. Without --list, KEY is
     /// required and conflicts with this flag, so it never stands alone.
     #[arg(long)]
     pub all_senders: bool,

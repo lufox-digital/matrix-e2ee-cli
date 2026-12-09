@@ -184,7 +184,12 @@ pub fn render(args: &ReactArgs, outcomes: &[ReactOutcome]) -> Result<Vec<String>
                 "the answer lists no reactions of other senders: the watch daemon is older than this command; restart it",
             )?;
         if args.json {
-            return Ok(vec![json_line(&json!({"reactions": found}))?]);
+            // Annotations this device cannot decrypt may be reactions: a
+            // caller must not read an empty list as "nobody reacted" then.
+            let undecryptable = outcomes.first().map_or(0, |o| o.skipped_unconfirmed);
+            return Ok(vec![json_line(
+                &json!({"reactions": found, "undecryptable": undecryptable}),
+            )?]);
         }
         return Ok(found
             .iter()
@@ -263,8 +268,8 @@ fn removed_keys(outcome: &ReactOutcome) -> Vec<String> {
 /// Without `--list`, `--remove` and `--replace` each is matrix-watchd.py's
 /// "react" (`room`, `event_id`, `key`); those three options travel as the
 /// extra fields `list`, `remove` and `replace`, which only this tool's
-/// daemon reads; so does `all_senders` with `list`. `replace` goes with the last KEY only and leaves out the
-/// keys being set, so an earlier failure removes nothing and a key that is
+/// daemon reads; so does `all_senders` with `list`. `replace` goes with the
+/// last KEY only and leaves out the keys being set, so an earlier failure removes nothing and a key that is
 /// both set and replaced is kept. Every key is checked as [`parse_mode`]
 /// checks it before anything is sent.
 pub fn requests_for(args: &ReactArgs) -> Result<Vec<Value>> {
@@ -1236,16 +1241,28 @@ mod tests {
             json!({"reactions": [
                 {"sender": "@b:example.org", "key": "🩹", "event_id": "$r2"},
                 {"sender": "@me:example.org", "key": "▶️", "event_id": "$r1"}
-            ]})
+            ], "undecryptable": 0})
         );
         // Nobody reacted: an empty list, not an error.
         let none = ReactOutcome {
             all_reactions: Some(Vec::new()),
             ..outcome(None, &[])
         };
+        // Undecryptable annotations are counted in the JSON.
+        let hidden = ReactOutcome {
+            skipped_unconfirmed: 2,
+            ..none.clone()
+        };
+        let line = render(&json_all, std::slice::from_ref(&hidden))
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap(),
+            json!({"reactions": [], "undecryptable": 2})
+        );
         assert_eq!(
             render(&json_all, std::slice::from_ref(&none)).unwrap(),
-            strs(&[r#"{"reactions":[]}"#])
+            strs(&[r#"{"reactions":[],"undecryptable":0}"#])
         );
         // An older watch daemon answers with the own list only: an error.
         let old_daemon: ReactOutcome =
