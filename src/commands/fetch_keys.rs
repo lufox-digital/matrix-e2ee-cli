@@ -150,6 +150,16 @@ impl KeyInfo for matrix_sdk_base::crypto::store::types::RoomKeyInfo {
     }
 }
 
+/// The result of a scan without an undecryptable message. A scan that was CUT
+/// SHORT says nothing about the older events it did not read.
+fn no_missing_keys(cut_short: bool) -> &'static str {
+    if cut_short {
+        "✅ No missing keys among the messages read; older ones were not checked"
+    } else {
+        "✅ No missing keys - all messages decryptable!"
+    }
+}
+
 /// Print a line per key the store has received since the last call; return
 /// how many.
 pub fn drain<S, I, E>(keys: &mut S) -> usize
@@ -242,7 +252,7 @@ pub async fn run(args: FetchKeysArgs) -> Result<()> {
     let before = Scan::of(&events);
     print!("{}", before.report());
     if before.undecryptable.is_empty() {
-        println!("\n✅ No missing keys - all messages decryptable!");
+        println!("\n{}", no_missing_keys(cut_short.is_some()));
         return Ok(());
     }
 
@@ -402,6 +412,15 @@ mod tests {
             "{none}"
         );
         assert!(none.contains("Now decryptable: 0 of 4"), "{none}");
+    }
+
+    #[test]
+    fn a_scan_that_was_cut_short_does_not_speak_for_all_messages() {
+        assert_eq!(
+            no_missing_keys(false),
+            "✅ No missing keys - all messages decryptable!"
+        );
+        assert!(!no_missing_keys(true).contains("all messages"));
     }
 
     #[test]
