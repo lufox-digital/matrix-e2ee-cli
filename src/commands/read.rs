@@ -399,8 +399,8 @@ pub async fn room_encryption(room: &Room) -> Result<(bool, Option<String>)> {
 /// What [`fetch_events`] read.
 pub struct Fetched {
     pub events: Vec<TimelineEvent>,
-    /// The whole warning line when a bound ended the read before it had
-    /// `limit` events or came to the start of the history.
+    /// The whole warning line when a bound or a failed request ended the read
+    /// before it had `limit` events or came to the start of the history.
     pub cut_short: Option<String>,
 }
 
@@ -414,7 +414,8 @@ pub struct Fetched {
 ///
 /// The server decides how many pages there are, so the read is bounded:
 /// [`MAX_EMPTY_PAGES`], no token twice, and [`PAGING_BUDGET`] for all pages.
-/// A read that a bound ends says so in `cut_short`.
+/// A read that a bound or a failed request after the first page ends keeps the
+/// events it has and says so in `cut_short`.
 pub async fn fetch_events(room: &Room, limit: u32) -> Result<Fetched> {
     fetch_events_within(room, limit, PAGING_BUDGET).await
 }
@@ -430,14 +431,24 @@ async fn fetch_events_within(room: &Room, limit: u32, budget: Duration) -> Resul
         let mut options = MessagesOptions::backward();
         options.from = from.clone();
         options.limit = UInt::from(missing);
-        let Ok(page) = tokio::time::timeout_at(deadline, room.messages(options)).await else {
-            let bound = format!("the time limit of {budget:?} passed");
-            if from.is_none() {
-                bail!("cannot fetch messages: {bound}");
+        let page = match tokio::time::timeout_at(deadline, room.messages(options)).await {
+            Ok(Ok(page)) => page,
+            // Nothing read yet: an error, not an empty history.
+            Ok(Err(err)) if from.is_none() => {
+                return Err(err).context("cannot fetch messages");
             }
-            break bound;
+            Ok(Err(err)) => {
+                let err = format!("{:#}", anyhow::Error::new(err));
+                break format!("a request failed: {}", term(&err));
+            }
+            Err(_) => {
+                let bound = format!("the time limit of {budget:?} passed");
+                if from.is_none() {
+                    bail!("cannot fetch messages: {bound}");
+                }
+                break bound;
+            }
         };
-        let page = page.context("cannot fetch messages")?;
         let empty = page.chunk.is_empty();
         events.extend(page.chunk);
         missing = limit.saturating_sub(u32::try_from(events.len()).unwrap_or(u32::MAX));
@@ -1118,28 +1129,26 @@ pub(crate) mod tests {
         }
     }
 
-    /// A server with one message per answer; the answer to the token SLOW
-    /// takes 15 s, in the server's own thread.
-    fn slow_server(slow: usize) -> crate::mock_homeserver::MockHomeserver {
+    /// A server with one message per answer; the answer to the token N takes
+    /// SECONDS(N), in the server's own thread.
+    fn slow_server(seconds: fn(usize) -> u64) -> crate::mock_homeserver::MockHomeserver {
         numbered_pages(move |n| {
-            if n == slow {
-                std::thread::sleep(Duration::from_secs(15));
-            }
+            std::thread::sleep(Duration::from_secs(seconds(n)));
             (vec![numbered_message(n)], n + 1)
         })
     }
 
     #[tokio::test]
     async fn the_time_limit_covers_all_pages() {
-        // The slow answer comes long after the limit.
-        let read_with_slow = |slow: usize| async move {
-            let server = slow_server(slow);
+        let read_from = |seconds: fn(usize) -> u64| async move {
+            let server = slow_server(seconds);
             let client = server.client("@me:example.org").await;
             sync_once(&client).await.unwrap();
             let room = resolve_room(&client, "!r:example.org").await.unwrap();
             fetch_events_within(&room, 5, Duration::from_secs(3)).await
         };
-        let fetched = read_with_slow(1).await.unwrap();
+        // The second answer comes long after the limit.
+        let fetched = read_from(|n| if n == 1 { 15 } else { 0 }).await.unwrap();
         assert_eq!(fetched.events.len(), 1);
         assert_eq!(
             fetched.cut_short.as_deref(),
@@ -1147,12 +1156,55 @@ pub(crate) mod tests {
                 "warning: read only 1 of 5 events, and the history may go on: the time limit of 3s passed"
             )
         );
+        // Every answer comes in time, all of them together do not.
+        let fetched = read_from(|_| 2).await.unwrap();
+        assert_eq!(fetched.events.len(), 1);
+        assert!(fetched.cut_short.is_some());
         // Nothing read at all is an error, not an empty history.
-        let err = read_with_slow(0).await.err().expect("an error");
+        let err = read_from(|_| 15).await.err().expect("an error");
         assert_eq!(
             err.to_string(),
             "cannot fetch messages: the time limit of 3s passed"
         );
+    }
+
+    /// A server with one message per answer whose answer to the token BROKEN
+    /// is no JSON.
+    async fn read_with_broken(broken: usize) -> Result<ReadOutcome> {
+        let server = crate::commands::send::tests::room_server(false);
+        server.route_with(
+            "GET",
+            "/_matrix/client/v3/rooms/!r:example.org/messages",
+            move |query| match query_value(query, "from").map_or(0, |v| v.parse().unwrap()) {
+                n if n == broken => "no JSON".to_owned(),
+                n => json!({"chunk": [numbered_message(n)], "start": n.to_string(), "end": (n + 1).to_string()})
+                    .to_string(),
+            },
+        );
+        let client = server.client("@me:example.org").await;
+        sync_once(&client).await.unwrap();
+        let request = read_request(&read_args(&["!r:example.org", "-l", "5"]));
+        daemon_execute(&client, &request, async {}).await
+    }
+
+    #[tokio::test]
+    async fn a_failed_later_page_keeps_the_messages_before_it() {
+        let outcome = read_with_broken(2).await.unwrap();
+        assert_eq!(ids(&outcome), ["$0", "$1"]);
+        assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+        assert!(
+            outcome.warnings[0].starts_with(
+                "warning: read only 2 of 5 events, and the history may go on: a request failed: "
+            ),
+            "{:?}",
+            outcome.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_first_page_is_an_error() {
+        let err = read_with_broken(0).await.expect_err("an error");
+        assert_eq!(err.to_string(), "cannot fetch messages");
     }
 
     #[tokio::test]
