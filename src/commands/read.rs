@@ -8,10 +8,11 @@
 //! answers on its socket (the daemon holds the store and its lock), and
 //! takes the direct path otherwise. Both paths render the same lines here.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{Local, TimeZone};
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::deserialized_responses::{
@@ -27,8 +28,10 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use crate::ReadArgs;
+use crate::commands::react::MAX_PAGES;
 use crate::commands::{resolve_room, sync_once, via_daemon};
 use crate::config::load_config;
+use crate::daemon_client::REQUEST_TIMEOUT;
 use crate::session::{KeySharing, Paths, restore};
 use crate::text::{python_json, term, term_body};
 
@@ -131,6 +134,20 @@ pub const KEY_WAIT_ROUNDS: u32 = 6;
 pub const KEY_WAIT_INTERVAL: Duration = Duration::from_secs(5);
 pub const KEY_WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long the pages of one read of the history may take in all.
+pub const PAGING_BUDGET: Duration = Duration::from_secs(30);
+
+// The two reads of --request-keys and the wait between them end before the
+// daemon's client stops waiting for the answer.
+const _: () = assert!(
+    2 * PAGING_BUDGET.as_secs() + KEY_WAIT_ROUNDS as u64 * KEY_WAIT_INTERVAL.as_secs()
+        < REQUEST_TIMEOUT.as_secs()
+);
+
+/// Empty pages in a row after which a read stops. Some are normal: a server
+/// leaves out the events the user may not see.
+const MAX_EMPTY_PAGES: usize = MAX_PAGES;
+
 pub async fn run(args: ReadArgs) -> Result<()> {
     let paths = Paths::from_env()?;
     let request = read_request(&args);
@@ -210,13 +227,27 @@ where
     // Room::messages() decrypts each event; for one without its key,
     // matrix-sdk queues a key request to our other devices
     // (automatic-room-key-forwarding), which the next sync sends.
-    let mut lines = fetch_lines(&room, limit, room_encrypted).await?;
+    let (mut lines, mut cut_short) = fetch_lines(&room, limit, room_encrypted).await?;
     if request_keys && lines.iter().any(Line::is_undecryptable) {
         if let Some(line) = without_verified_device_warning(client).await {
             warn(line);
         }
         key_wait.await;
-        lines = fetch_lines(&room, limit, room_encrypted).await?;
+        // A second read that fails or is cut short must not cost messages the
+        // first one already has.
+        match fetch_lines(&room, limit, room_encrypted).await {
+            Ok((again, Some(line))) if again.len() < lines.len() => {
+                cut_short = cut_short.or(Some(line));
+            }
+            Ok(again) => (lines, cut_short) = again,
+            Err(err) => warn(format!(
+                "warning: the read after the key requests failed, so these are the messages from before it: {}",
+                term(&format!("{err:#}"))
+            )),
+        }
+    }
+    if let Some(line) = cut_short {
+        warn(line);
     }
     Ok(lines)
 }
@@ -365,20 +396,84 @@ pub async fn room_encryption(room: &Room) -> Result<(bool, Option<String>)> {
     )
 }
 
-/// The last `limit` timeline events of `room` as the server returns them
-/// (/messages backwards: newest first, Python's order).
-pub async fn fetch_events(room: &Room, limit: u32) -> Result<Vec<TimelineEvent>> {
-    let mut options = MessagesOptions::backward();
-    options.limit = UInt::from(limit);
-    Ok(room
-        .messages(options)
-        .await
-        .context("cannot fetch messages")?
-        .chunk)
+/// What [`fetch_events`] read.
+pub struct Fetched {
+    pub events: Vec<TimelineEvent>,
+    /// The whole warning line when a bound ended the read before it had
+    /// `limit` events or came to the start of the history.
+    pub cut_short: Option<String>,
 }
 
-async fn fetch_lines(room: &Room, limit: u32, room_encrypted: bool) -> Result<Vec<Line>> {
-    Ok(lines_of(&fetch_events(room, limit).await?, room_encrypted))
+/// The last `limit` timeline events of `room` as the server returns them
+/// (/messages backwards: newest first, Python's order).
+///
+/// A server caps the events of one answer whatever `limit` says (Synapse at
+/// 1000), so a short answer is not the start of the history: the next
+/// request goes on from its "end" token. The history starts where an answer
+/// names no "end", or is empty and names the token it was asked with.
+///
+/// The server decides how many pages there are, so the read is bounded:
+/// [`MAX_EMPTY_PAGES`], no token twice, and [`PAGING_BUDGET`] for all pages.
+/// A read that a bound ends says so in `cut_short`.
+pub async fn fetch_events(room: &Room, limit: u32) -> Result<Fetched> {
+    fetch_events_within(room, limit, PAGING_BUDGET).await
+}
+
+async fn fetch_events_within(room: &Room, limit: u32, budget: Duration) -> Result<Fetched> {
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut events = Vec::new();
+    let mut from: Option<String> = None;
+    let mut tokens = BTreeSet::new();
+    let mut empty_pages = 0;
+    let mut missing = limit;
+    let bound = loop {
+        let mut options = MessagesOptions::backward();
+        options.from = from.clone();
+        options.limit = UInt::from(missing);
+        let Ok(page) = tokio::time::timeout_at(deadline, room.messages(options)).await else {
+            let bound = format!("the time limit of {budget:?} passed");
+            if from.is_none() {
+                bail!("cannot fetch messages: {bound}");
+            }
+            break bound;
+        };
+        let page = page.context("cannot fetch messages")?;
+        let empty = page.chunk.is_empty();
+        events.extend(page.chunk);
+        missing = limit.saturating_sub(u32::try_from(events.len()).unwrap_or(u32::MAX));
+        let end = page
+            .end
+            .filter(|end| !(empty && from.as_ref() == Some(end)));
+        let Some(end) = end.filter(|_| missing > 0) else {
+            return Ok(Fetched {
+                events,
+                cut_short: None,
+            });
+        };
+        if !tokens.insert(end.clone()) {
+            break "the server repeated a page token".to_owned();
+        }
+        empty_pages = if empty { empty_pages + 1 } else { 0 };
+        if empty_pages == MAX_EMPTY_PAGES {
+            break format!("the server sent {MAX_EMPTY_PAGES} empty pages in a row");
+        }
+        from = Some(end);
+    };
+    let cut_short = Some(format!(
+        "warning: read only {} of {limit} events, and the history may go on: {bound}",
+        events.len()
+    ));
+    Ok(Fetched { events, cut_short })
+}
+
+/// The messages among the last `limit` events, and [`Fetched::cut_short`].
+async fn fetch_lines(
+    room: &Room,
+    limit: u32,
+    room_encrypted: bool,
+) -> Result<(Vec<Line>, Option<String>)> {
+    let fetched = fetch_events(room, limit).await?;
+    Ok((lines_of(&fetched.events, room_encrypted), fetched.cut_short))
 }
 
 /// The messages among `events`, in the order given (no re-sorting: Python
@@ -732,7 +827,8 @@ pub(crate) mod tests {
     /// The timeline the read tests serve, newest first, as the bytes the
     /// server sends: a text message, a notice with HTML, an image whose
     /// `info` keys are not sorted, a file whose `file.url` is null, and (in
-    /// an encrypted room) an event nobody can decrypt.
+    /// an encrypted room) an event nobody can decrypt. It is the room's whole
+    /// history, so there is no "end" token.
     pub fn timeline(encrypted: bool) -> String {
         let mut chunk = vec![
             json!({"type": "m.room.message", "event_id": "$t:example.org", "sender": "@a:example.org",
@@ -765,10 +861,7 @@ pub(crate) mod tests {
                 .to_string(),
             );
         }
-        format!(
-            r#"{{"chunk": [{}], "start": "t0", "end": "t1"}}"#,
-            chunk.join(", ")
-        )
+        format!(r#"{{"chunk": [{}], "start": "t0"}}"#, chunk.join(", "))
     }
 
     /// [`crate::commands::send::tests::room_server`] that also serves
@@ -830,6 +923,297 @@ pub(crate) mod tests {
             warnings.into_inner(),
             messages_queries(&server),
         )
+    }
+
+    /// The value of KEY in a query as sent.
+    fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+        query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find_map(|(k, v)| (k == key).then_some(v))
+    }
+
+    /// [`crate::commands::send::tests::room_server`] whose room has COUNT
+    /// messages, $0 the newest. One /messages answer has at most CAP of them,
+    /// whatever "limit" says, and an "end" token while older ones are left;
+    /// with ALWAYS_END every answer has one, at the start of the history the
+    /// token of the request.
+    fn paging_server(
+        count: usize,
+        cap: usize,
+        always_end: bool,
+    ) -> crate::mock_homeserver::MockHomeserver {
+        let server = crate::commands::send::tests::room_server(false);
+        server.route_with(
+            "GET",
+            "/_matrix/client/v3/rooms/!r:example.org/messages",
+            move |query| {
+                let number = |key: &str| query_value(query, key).map(|v| v.parse().unwrap());
+                let start: usize = number("from").unwrap_or(0);
+                // ruma leaves the default limit (10) out of the query.
+                let limit = number("limit").unwrap_or(10);
+                let end = count.min(start + limit.min(cap));
+                let chunk: Vec<Value> = (start..end).map(numbered_message).collect();
+                let mut page = json!({"chunk": chunk, "start": start.to_string()});
+                if always_end || end < count {
+                    page["end"] = json!(end.to_string());
+                }
+                page.to_string()
+            },
+        );
+        server
+    }
+
+    /// [`room_server`](crate::commands::send::tests::room_server) whose
+    /// /messages answer for the token N (no token: 0) is PAGE(N): the events
+    /// in it, and the "end" token.
+    fn numbered_pages(
+        page: impl Fn(usize) -> (Vec<Value>, usize) + Send + Sync + 'static,
+    ) -> crate::mock_homeserver::MockHomeserver {
+        let server = crate::commands::send::tests::room_server(false);
+        server.route_with(
+            "GET",
+            "/_matrix/client/v3/rooms/!r:example.org/messages",
+            move |query| {
+                let from = query_value(query, "from").map_or(0, |v| v.parse().unwrap());
+                let (chunk, end) = page(from);
+                json!({"chunk": chunk, "start": from.to_string(), "end": end.to_string()})
+                    .to_string()
+            },
+        );
+        server
+    }
+
+    fn numbered_message(n: usize) -> Value {
+        let mut event = message("m.text", &format!("message {n}"));
+        event["event_id"] = json!(format!("${n}"));
+        event
+    }
+
+    /// What `read` did against a server.
+    struct Pages {
+        /// The event ids it returned.
+        ids: Vec<String>,
+        /// "from" (empty: none) and "limit" of each /messages request.
+        requests: Vec<(String, String)>,
+        warnings: Vec<String>,
+    }
+
+    /// `read -l LIMIT` against SERVER, as the watch daemon carries it out.
+    async fn read_pages(server: &crate::mock_homeserver::MockHomeserver, limit: &str) -> Pages {
+        let client = server.client("@me:example.org").await;
+        sync_once(&client).await.unwrap();
+        let request = read_request(&read_args(&["!r:example.org", "-l", limit]));
+        let read = daemon_execute(&client, &request, async {});
+        let outcome = tokio::time::timeout(Duration::from_secs(20), read)
+            .await
+            .expect("the read does not end")
+            .unwrap();
+        let value = |query: &str, key| query_value(query, key).unwrap_or_default().to_owned();
+        Pages {
+            ids: outcome.lines().into_iter().map(|l| l.event_id).collect(),
+            requests: messages_queries(server)
+                .iter()
+                .map(|q| (value(q, "from"), value(q, "limit")))
+                .collect(),
+            warnings: outcome.warnings,
+        }
+    }
+
+    fn requests(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(from, limit)| (from.to_string(), limit.to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_read_goes_on_past_the_server_s_cap() {
+        let read = read_pages(&paging_server(9, 2, false), "5").await;
+        // Newest first across the answers.
+        assert_eq!(read.ids, ["$0", "$1", "$2", "$3", "$4"]);
+        // Each request asks for what is still missing.
+        assert_eq!(
+            read.requests,
+            requests(&[("", "5"), ("2", "3"), ("4", "1")])
+        );
+        assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+    }
+
+    #[tokio::test]
+    async fn a_read_ends_with_the_room_s_history() {
+        // The last answer has no "end".
+        let read = read_pages(&paging_server(5, 2, false), "50").await;
+        assert_eq!(read.ids, ["$0", "$1", "$2", "$3", "$4"]);
+        let to_the_start = [("", "50"), ("2", "48"), ("4", "46")];
+        assert_eq!(read.requests, requests(&to_the_start));
+        assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+        // The last answer is empty and repeats the token of its request.
+        let read = read_pages(&paging_server(5, 2, true), "50").await;
+        assert_eq!(read.ids, ["$0", "$1", "$2", "$3", "$4"]);
+        let once_more = [&to_the_start[..], &[("5", "45")]].concat();
+        assert_eq!(read.requests, requests(&once_more));
+        assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+    }
+
+    #[tokio::test]
+    async fn one_request_is_enough_when_its_answer_has_the_events() {
+        // Older messages are left, so the answer has an "end".
+        let read = read_pages(&paging_server(9, 100, false), "5").await;
+        assert_eq!(read.ids, ["$0", "$1", "$2", "$3", "$4"]);
+        assert_eq!(read.requests, requests(&[("", "5")]));
+        assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+    }
+
+    #[tokio::test]
+    async fn endless_empty_pages_end_the_read_with_a_warning() {
+        // A message, then nothing but empty pages, each with a new token.
+        let server = numbered_pages(|n| match n {
+            0 => (vec![numbered_message(0)], 1),
+            _ => (Vec::new(), n + 1),
+        });
+        let read = read_pages(&server, "5").await;
+        assert_eq!(read.ids, ["$0"]);
+        assert_eq!(read.requests.len(), 1 + MAX_EMPTY_PAGES);
+        assert_eq!(
+            read.warnings,
+            [
+                "warning: read only 1 of 5 events, and the history may go on: the server sent 50 empty pages in a row"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_pages_between_messages_do_not_end_the_read() {
+        // Every second page is empty: more than the bound, never in a row.
+        let server = numbered_pages(|n| match n % 2 {
+            0 => (Vec::new(), n + 1),
+            _ => (vec![numbered_message(n)], n + 1),
+        });
+        let wanted = MAX_EMPTY_PAGES + 5;
+        let read = read_pages(&server, &wanted.to_string()).await;
+        assert_eq!(read.ids.len(), wanted);
+        assert_eq!(read.requests.len(), 2 * wanted);
+        assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_token_ends_the_read_with_a_warning() {
+        // The third answer names the first one's token, or its own request's.
+        for end in [1, 2] {
+            let server = numbered_pages(move |n| {
+                let next = if n == 2 { end } else { n + 1 };
+                (vec![numbered_message(n)], next)
+            });
+            let read = read_pages(&server, "50").await;
+            assert_eq!(read.ids, ["$0", "$1", "$2"], "end {end}");
+            assert_eq!(read.requests.len(), 3, "end {end}");
+            assert_eq!(
+                read.warnings,
+                [
+                    "warning: read only 3 of 50 events, and the history may go on: the server repeated a page token"
+                ],
+                "end {end}"
+            );
+        }
+    }
+
+    /// A server with one message per answer; the answer to the token SLOW
+    /// takes 15 s, in the server's own thread.
+    fn slow_server(slow: usize) -> crate::mock_homeserver::MockHomeserver {
+        numbered_pages(move |n| {
+            if n == slow {
+                std::thread::sleep(Duration::from_secs(15));
+            }
+            (vec![numbered_message(n)], n + 1)
+        })
+    }
+
+    #[tokio::test]
+    async fn the_time_limit_covers_all_pages() {
+        // The slow answer comes long after the limit.
+        let read_with_slow = |slow: usize| async move {
+            let server = slow_server(slow);
+            let client = server.client("@me:example.org").await;
+            sync_once(&client).await.unwrap();
+            let room = resolve_room(&client, "!r:example.org").await.unwrap();
+            fetch_events_within(&room, 5, Duration::from_secs(3)).await
+        };
+        let fetched = read_with_slow(1).await.unwrap();
+        assert_eq!(fetched.events.len(), 1);
+        assert_eq!(
+            fetched.cut_short.as_deref(),
+            Some(
+                "warning: read only 1 of 5 events, and the history may go on: the time limit of 3s passed"
+            )
+        );
+        // Nothing read at all is an error, not an empty history.
+        let err = read_with_slow(0).await.err().expect("an error");
+        assert_eq!(
+            err.to_string(),
+            "cannot fetch messages: the time limit of 3s passed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_that_asks_for_keys_warns_once_that_it_was_cut_short() {
+        // Two reads, each cut short by the repeated token.
+        let server = numbered_pages(|_| (vec![encrypted("$u", "s")], 1));
+        let client = server.client("@me:example.org").await;
+        sync_once(&client).await.unwrap();
+        let request = read_request(&read_args(&["!r:example.org", "-k"]));
+        let outcome = daemon_execute(&client, &request, async {}).await.unwrap();
+        assert_eq!(messages_queries(&server).len(), 4);
+        let cut_short = |line: &&String| line.contains("the history may go on");
+        assert_eq!(
+            outcome.warnings.iter().filter(cut_short).count(),
+            1,
+            "{:?}",
+            outcome.warnings
+        );
+    }
+
+    /// `read -k` in a room with three messages, the newest without its key,
+    /// one per answer. SECOND is the answer to every request after them.
+    async fn read_again(second: fn(usize) -> (Vec<Value>, usize)) -> ReadOutcome {
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let server = numbered_pages(move |n| {
+            let first = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 3;
+            match (first, n) {
+                (true, 0) => (vec![encrypted("$u", "s")], 1),
+                (true, n) => (vec![numbered_message(n)], n + 1),
+                (false, n) => second(n),
+            }
+        });
+        let client = server.client("@me:example.org").await;
+        sync_once(&client).await.unwrap();
+        let request = read_request(&read_args(&["!r:example.org", "-l", "3", "-k"]));
+        daemon_execute(&client, &request, async {}).await.unwrap()
+    }
+
+    fn ids(outcome: &ReadOutcome) -> Vec<String> {
+        outcome.lines().into_iter().map(|l| l.event_id).collect()
+    }
+
+    #[tokio::test]
+    async fn a_second_read_that_is_cut_short_keeps_the_messages_of_the_first() {
+        // The second read gets one message, then the same token again.
+        let outcome = read_again(|_| (vec![numbered_message(0)], 0)).await;
+        assert_eq!(ids(&outcome), ["$u", "$1", "$2"]);
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|w| w.contains("read only 2 of 3 events")),
+            "{:?}",
+            outcome.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn a_complete_second_read_replaces_the_first() {
+        let outcome = read_again(|n| (vec![numbered_message(n + 10)], n + 1)).await;
+        assert_eq!(ids(&outcome), ["$10", "$11", "$12"]);
     }
 
     #[test]

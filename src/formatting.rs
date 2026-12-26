@@ -167,7 +167,7 @@ pub fn shorten_service_urls(text: &str) -> Result<String> {
 }
 
 /// `html.escape(text, quote=True)`.
-fn escape_html(text: &str) -> String {
+pub fn escape_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -419,6 +419,18 @@ pub fn add_bot_prefix(message: &str, prefix: &str) -> Result<String> {
     } else {
         Ok(format!("{prefix} {message}"))
     }
+}
+
+/// The bot prefix before a text that is not Markdown: a plain text body, or
+/// HTML (with PREFIX escaped by the caller). As with [`add_bot_prefix`], a
+/// text that already opens with it is returned unchanged; a leading "#" is
+/// no heading here.
+pub fn add_plain_prefix(text: &str, prefix: &str) -> String {
+    let marker = py_strip(prefix);
+    if !marker.is_empty() && py_lstrip(text).starts_with(marker) {
+        return text.to_owned();
+    }
+    format!("{prefix} {text}")
 }
 
 /// `inject_pills`: the first plain `@localpart` or `localpart` of each user

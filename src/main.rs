@@ -200,6 +200,11 @@ pub struct SendArgs {
     /// matrix-hookshot bridge without encryption (`!hookshot webhook <name>`).
     #[arg(long, conflicts_with = "trust_unverified_devices")]
     pub plaintext: bool,
+    /// Send the HTML in FILE, unchanged, as the message's formatted_body, encrypted as any
+    /// message is. MESSAGE is then the plain text body and not read as Markdown. The bot prefix
+    /// goes before both, and --mention puts no pill into the HTML.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["plaintext", "emote"])]
+    pub formatted_body_file: Option<std::path::PathBuf>,
     /// Print the result as JSON.
     #[arg(long)]
     pub json: bool,

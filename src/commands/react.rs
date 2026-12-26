@@ -34,7 +34,7 @@ use crate::session::{DataDirLock, KeySharing, Paths, Restored, restore};
 use crate::text::{json_line, term};
 
 /// Guard against a server that never stops paging (100 reactions a page).
-const MAX_PAGES: usize = 50;
+pub const MAX_PAGES: usize = 50;
 
 /// One live reaction of the user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
