@@ -1853,7 +1853,7 @@ pub mod unix {
     pub const BACKFILL_PAGES: usize = 5;
     pub const BACKFILL_PAGE_SIZE: u32 = 100;
     /// How long one back-fill may take in all.
-    const BACKFILL_BUDGET: Duration = Duration::from_secs(30);
+    const BACKFILL_BUDGET: Duration = read::PAGING_BUDGET;
 
     /// One page of `/messages` backwards: newest first, and the token of
     /// the page before it (`None` at the start of the room).
@@ -3356,7 +3356,7 @@ pub mod unix {
                     "sender": bob.as_str(), "origin_server_ts": 1_700_000_000_000u64,
                     "room_id": room_id.as_str(),
                     "content": serde_json::to_value(&encrypted).unwrap()}],
-                    "start": "t0", "end": "t1"})
+                    "start": "t0"})
                 .to_string(),
             );
             // Every sync long-polls a while, so one is in flight, without the

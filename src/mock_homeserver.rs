@@ -25,12 +25,17 @@ pub struct Recorded {
     pub body: String,
 }
 
+/// Makes an answer's body from the request's query (as sent, without "?").
+type Answer = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
 #[derive(Clone)]
 struct Route {
     method: String,
     path: String,
     status: u16,
     body: String,
+    /// Makes the body in place of `body`.
+    answer: Option<Answer>,
     /// How long the answer waits; a request of a delayed route counts as
     /// in flight meanwhile.
     delay: Duration,
@@ -82,6 +87,7 @@ fn base_routes() -> Vec<Route> {
         path: path.into(),
         status: 200,
         body: body.into(),
+        answer: None,
         delay: Duration::ZERO,
         after: None,
         used: Arc::default(),
@@ -154,7 +160,29 @@ impl MockHomeserver {
             path: path.into(),
             status,
             body: body.into(),
+            answer: None,
             delay,
+            after: None,
+            used: Arc::default(),
+        });
+        self
+    }
+
+    /// [`Self::route`] with status 200 and the body ANSWER makes from the
+    /// request's query (as sent, without "?").
+    pub fn route_with(
+        &self,
+        method: &str,
+        path: &str,
+        answer: impl Fn(&str) -> String + Send + Sync + 'static,
+    ) -> &Self {
+        self.routes.lock().unwrap().push(Route {
+            method: method.into(),
+            path: path.into(),
+            status: 200,
+            body: String::new(),
+            answer: Some(Arc::new(answer)),
+            delay: Duration::ZERO,
             after: None,
             used: Arc::default(),
         });
@@ -179,6 +207,7 @@ impl MockHomeserver {
                 path: path.into(),
                 status: 200,
                 body: body.into(),
+                answer: None,
                 delay,
                 after: Some(after.into()),
                 used: Arc::default(),
@@ -311,7 +340,7 @@ fn serve(
     received.lock().unwrap().push(Recorded {
         method: method.clone(),
         path: path.clone(),
-        query,
+        query: query.clone(),
         body,
     });
     let mut table = routes.lock().unwrap().clone();
@@ -326,7 +355,13 @@ fn serve(
                         && !r.used.swap(true, Ordering::SeqCst)
                 })
         })
-        .map(|r| (r.status, r.body.clone(), r.delay))
+        .map(|r| {
+            let body = match &r.answer {
+                Some(answer) => answer(&query),
+                None => r.body.clone(),
+            };
+            (r.status, body, r.delay)
+        })
         .unwrap_or((
             404,
             r#"{"errcode": "M_UNRECOGNIZED", "error": "Unrecognized request"}"#.into(),

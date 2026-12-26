@@ -19,7 +19,7 @@ use matrix_sdk::deserialized_responses::{TimelineEvent, TimelineEventKind};
 
 use crate::FetchKeysArgs;
 use crate::commands::read::{
-    SyncWarnings, fetch_events, sync_with_timeout, to_line, warn_without_verified_device,
+    Fetched, SyncWarnings, fetch_events, sync_with_timeout, to_line, warn_without_verified_device,
 };
 use crate::commands::resolve_room;
 use crate::config::load_config;
@@ -235,7 +235,11 @@ pub async fn run(args: FetchKeysArgs) -> Result<()> {
     println!("Room: {}", term(&name));
 
     println!("\nFetching {} messages from room...", args.limit);
-    let before = Scan::of(&fetch_events(&room, args.limit).await?);
+    let Fetched { events, cut_short } = fetch_events(&room, args.limit).await?;
+    if let Some(line) = &cut_short {
+        eprintln!("{line}");
+    }
+    let before = Scan::of(&events);
     print!("{}", before.report());
     if before.undecryptable.is_empty() {
         println!("\n✅ No missing keys - all messages decryptable!");
@@ -263,7 +267,12 @@ pub async fn run(args: FetchKeysArgs) -> Result<()> {
     )
     .await;
 
-    let after = Scan::of(&fetch_events(&room, args.limit).await?);
+    let again = fetch_events(&room, args.limit).await?;
+    // One warning for the two scans of the same window.
+    if let (None, Some(line)) = (&cut_short, &again.cut_short) {
+        eprintln!("{line}");
+    }
+    let after = Scan::of(&again.events);
     print!("{}", results(&before, received, &after));
     Ok(())
 }
