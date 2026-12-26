@@ -1318,7 +1318,7 @@ pub mod unix {
                 .to_owned();
             let result = match op.as_str() {
                 "status" => Ok(self.status()),
-                "send" => {
+                "send" | send::FORMATTED_OP => {
                     let trust = send::request_trusts_unverified(&request);
                     self.run_op(trust, |c| async move {
                         to_answer(send::execute(&c, &request).await?)
@@ -3570,6 +3570,85 @@ pub mod unix {
             let sent = sends(&server);
             assert_eq!(sent.len(), 2, "{sent:?}");
             assert_eq!(sent[1].0, "m.room.encrypted");
+        }
+
+        /// `send --formatted-body-file` through the daemon and directly,
+        /// against the same server state: the same event, encrypted in an
+        /// encrypted room.
+        #[tokio::test]
+        async fn given_html_through_the_daemon_is_the_event_of_the_direct_path() {
+            use crate::commands::send::tests::{
+                GIVEN_HTML, MARKUP_PREFIX, decrypted_content, formatted_args, formatted_content,
+                html_file, room_server, sends,
+            };
+            use crate::commands::send::{execute, send_request};
+            let file = html_file(GIVEN_HTML);
+            let request = send_request(&formatted_args(file.path()), Some(MARKUP_PREFIX)).unwrap();
+            for encrypted in [false, true] {
+                let mut events = Vec::new();
+                for through_daemon in [false, true] {
+                    let server = room_server(encrypted);
+                    let client = server.client("@me:example.org").await;
+                    crate::commands::sync_once(&client).await.unwrap();
+                    let dir = short_tempdir();
+                    let answer = if through_daemon {
+                        let paths = Paths {
+                            data_dir: dir.path().to_owned(),
+                        };
+                        let daemon = daemon_with(client.clone(), &paths);
+                        daemon.dispatch(request.clone()).await
+                    } else {
+                        to_answer(execute(&client, &request).await.unwrap()).unwrap()
+                    };
+                    assert_eq!(
+                        answer,
+                        json!({"ok": true, "event_id": "$sent:example.org",
+                            "room_id": "!r:example.org", "encrypted": encrypted})
+                    );
+                    let sent = sends(&server);
+                    assert_eq!(sent.len(), 1, "{sent:?}");
+                    let (kind, content) = &sent[0];
+                    events.push(if encrypted {
+                        assert_eq!(kind, "m.room.encrypted");
+                        decrypted_content(&client, content).await
+                    } else {
+                        assert_eq!(kind, "m.room.message");
+                        content.clone()
+                    });
+                }
+                assert_eq!(events, [formatted_content(), formatted_content()]);
+            }
+        }
+
+        /// With trust_unverified_devices the daemon closes its client and
+        /// opens the store for that send, for given HTML as for any message.
+        /// There is no session here, so opening it is what fails.
+        #[tokio::test]
+        async fn given_html_for_unverified_devices_reopens_the_store_as_send_does() {
+            use crate::commands::send::send_request;
+            use crate::commands::send::tests::{
+                GIVEN_HTML, formatted_args, html_file, rich_args, room_server, sends,
+            };
+            let file = html_file(GIVEN_HTML);
+            for mut args in [rich_args(), formatted_args(file.path())] {
+                args.trust_unverified_devices = true;
+                let request = send_request(&args, None).unwrap();
+                let server = room_server(true);
+                let client = server.client("@me:example.org").await;
+                crate::commands::sync_once(&client).await.unwrap();
+                let dir = short_tempdir();
+                let paths = Paths {
+                    data_dir: dir.path().to_owned(),
+                };
+                let answer = daemon_with(client, &paths).dispatch(request.clone()).await;
+                let error = answer["error"].as_str().unwrap_or_default();
+                assert!(
+                    error.starts_with("cannot open the store for a send to unverified devices"),
+                    "{}: {answer}",
+                    request["op"]
+                );
+                assert!(sends(&server).is_empty());
+            }
         }
 
         #[tokio::test]

@@ -15,6 +15,13 @@
 //! own, [`PLAINTEXT_OP`]: a watch daemon that does not know it refuses the
 //! request, where a field it does not read would be ignored and the message
 //! encrypted.
+//!
+//! `--formatted-body-file` sends the caller's own HTML as `formatted_body`,
+//! encrypted like any message. For the same reason its request has the op
+//! [`FORMATTED_OP`]: in a "send", a body that renders to more than its text
+//! replaces the request's `formatted_body` with the HTML rendered from it.
+
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use matrix_sdk::encryption::identities::Device;
@@ -31,7 +38,9 @@ use serde_json::{Value, json};
 use crate::SendArgs;
 use crate::commands::{resolve_room, sync_once, via_daemon};
 use crate::config::{load_bot_prefix, load_config};
-use crate::formatting::{add_bot_prefix, inject_pills, markdown_to_html};
+use crate::formatting::{
+    add_bot_prefix, add_plain_prefix, escape_html, inject_pills, markdown_to_html,
+};
 use crate::session::{KeySharing, Paths, restore};
 use crate::text::{json_line, term};
 
@@ -78,6 +87,9 @@ pub async fn run(args: SendArgs) -> Result<()> {
 /// the HTML of the prefixed text with pills for the --mention users, sent as
 /// `formatted_body` when it differs from the text.
 /// With `--plaintext` the op is [`PLAINTEXT_OP`] instead of "send".
+/// With `--formatted-body-file` it is [`FORMATTED_OP`], and `formatted_body`
+/// is the file's HTML: neither the HTML nor the text is rendered, both only
+/// get the prefix.
 pub fn send_request(args: &SendArgs, bot_prefix: Option<&str>) -> Result<Value> {
     let msgtype = if args.notice {
         "m.notice"
@@ -86,13 +98,29 @@ pub fn send_request(args: &SendArgs, bot_prefix: Option<&str>) -> Result<Value> 
     } else {
         "m.text"
     };
-    let body = match bot_prefix.filter(|p| !p.is_empty()) {
-        Some(prefix) if !args.no_prefix && !args.emote => add_bot_prefix(&args.message, prefix)?,
-        _ => args.message.clone(),
+    let prefix = bot_prefix.filter(|p| !p.is_empty() && !args.no_prefix && !args.emote);
+    let (op, body, html) = if let Some(file) = &args.formatted_body_file {
+        let html = read_formatted_body(file)?;
+        let (body, html) = match prefix {
+            Some(prefix) => (
+                add_plain_prefix(&args.message, prefix),
+                add_plain_prefix(&html, &escape_html(prefix)),
+            ),
+            None => (args.message.clone(), html),
+        };
+        (FORMATTED_OP, body, Some(html))
+    } else {
+        let body = match prefix {
+            Some(prefix) => add_bot_prefix(&args.message, prefix)?,
+            None => args.message.clone(),
+        };
+        let html = markdown_to_html(&inject_pills(&body, &args.mention)?)?;
+        let op = if args.plaintext { PLAINTEXT_OP } else { "send" };
+        let html = (html != body).then_some(html);
+        (op, body, html)
     };
-    let html = markdown_to_html(&inject_pills(&body, &args.mention)?)?;
     let mut request = json!({
-        "op": if args.plaintext { PLAINTEXT_OP } else { "send" },
+        "op": op,
         "body": body,
         "msgtype": msgtype,
         "trust_unverified_devices": args.trust_unverified_devices,
@@ -114,10 +142,29 @@ pub fn send_request(args: &SendArgs, bot_prefix: Option<&str>) -> Result<Value> 
     if args.mention_room {
         request["mention_room"] = json!(true);
     }
-    if html != body {
+    if let Some(html) = html {
         request["formatted_body"] = json!(html);
     }
     Ok(request)
+}
+
+/// The HTML of `--formatted-body-file`, as the file holds it. A file with
+/// nothing but whitespace is refused: clients that render HTML would show an
+/// empty message.
+fn read_formatted_body(file: &Path) -> Result<String> {
+    let html = std::fs::read_to_string(file).with_context(|| {
+        format!(
+            "cannot read --formatted-body-file {}; nothing was sent",
+            file.display()
+        )
+    })?;
+    if html.trim().is_empty() {
+        bail!(
+            "--formatted-body-file {} is empty; nothing was sent",
+            file.display()
+        );
+    }
+    Ok(html)
 }
 
 /// What a sent message is reported as, on the direct path and in the
@@ -175,23 +222,38 @@ pub const PLAINTEXT_OP: &str = "send_plaintext";
 /// The warning of a plaintext send into an encrypted room.
 pub const PLAINTEXT_WARNING: &str = "the room is encrypted, but --plaintext sends this message unencrypted: the homeserver and everyone who joins the room later can read it";
 
+/// The op of a "send" request for `--formatted-body-file`.
+pub const FORMATTED_OP: &str = "send_formatted";
+
 /// Whether the request asks for a plaintext send ([`PLAINTEXT_OP`]).
 pub fn request_is_plaintext(request: &Value) -> bool {
     request.get("op").and_then(Value::as_str) == Some(PLAINTEXT_OP)
 }
 
+/// Whether the request carries the caller's own HTML ([`FORMATTED_OP`]).
+pub fn request_is_formatted(request: &Value) -> bool {
+    request.get("op").and_then(Value::as_str) == Some(FORMATTED_OP)
+}
+
 /// A watch daemon's refusal of `request`, explained where a daemon older
-/// than `--plaintext` refused the plaintext op it does not know. The message
-/// was not sent then: the refusal is an error, never a reason to take the
-/// direct path, which could send it a second time.
+/// than `--plaintext` or `--formatted-body-file` refused the op it does not
+/// know. The message was not sent then: the refusal is an error, never a
+/// reason to take the direct path, which could send it a second time.
 pub fn daemon_refusal(err: anyhow::Error, request: &Value) -> anyhow::Error {
-    if request_is_plaintext(request) && err.to_string().contains("unknown op") {
-        err.context(
-            "the running watch daemon is older than --plaintext and did not send the message; restart the watch daemon, or stop it to send directly",
-        )
+    let option = if request_is_plaintext(request) {
+        "--plaintext"
+    } else if request_is_formatted(request) {
+        "--formatted-body-file"
     } else {
-        err
+        return err;
+    };
+    if !err.to_string().contains("unknown op") {
+        return err;
     }
+    let hint = format!(
+        "the running watch daemon is older than {option} and did not send the message; restart the watch daemon, or stop it to send directly"
+    );
+    err.context(hint)
 }
 
 /// Carry out a "send" request with `client`, which must have been built with
@@ -273,7 +335,9 @@ pub fn request_trusts_unverified(request: &Value) -> bool {
 /// the mentioned users (matrix-watchd.py's `op_send` renders it the same way;
 /// a request's own `formatted_body` is used only when the body renders to
 /// itself), and `thread_root` (with `m.in_reply_to` the `reply_to` event, or
-/// the root as a fallback) or else `reply_to` as the relation.
+/// the root as a fallback) or else `reply_to` as the relation. With
+/// [`FORMATTED_OP`] nothing is rendered: the request's `formatted_body` is
+/// the HTML, as it is.
 ///
 /// Unlike matrix-watchd.py, which lets `reply_to` win and writes no fallback,
 /// both paths of this tool build the event of the script's direct path.
@@ -308,11 +372,17 @@ pub fn message_content(request: &Value) -> Result<RoomMessageEventContent> {
     if !mentions.is_empty() {
         content["m.mentions"] = Value::Object(mentions);
     }
-    let html = markdown_to_html(&inject_pills(body, &ids)?)?;
-    let html = if html != body {
-        Some(html.as_str())
+    let given = request_opt(request, "formatted_body");
+    let rendered;
+    let html = if request_is_formatted(request) {
+        Some(given.context("the request has no \"formatted_body\"")?)
     } else {
-        request_opt(request, "formatted_body")
+        rendered = markdown_to_html(&inject_pills(body, &ids)?)?;
+        if rendered != body {
+            Some(rendered.as_str())
+        } else {
+            given
+        }
     };
     if let Some(html) = html {
         content["format"] = json!("org.matrix.custom.html");
@@ -1139,6 +1209,240 @@ pub(crate) mod tests {
         assert_eq!(format!("{unknown:#}"), "unknown op: \"send\"");
     }
 
+    /// HTML the Markdown renderer would escape, with text it would rewrite
+    /// (bold, a URL to shorten, an id to pill) and a final newline.
+    pub const GIVEN_HTML: &str = "<details><summary>2 skills &amp; more</summary>\n<ul><li>**b** https://github.com/o/r/pull/7</li></ul>alice @alice:example.org</details>\n";
+
+    /// A bot prefix that needs escaping in HTML.
+    pub const MARKUP_PREFIX: &str = "🤖 <ci>";
+
+    pub fn html_file(html: impl AsRef<[u8]>) -> tempfile::NamedTempFile {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), html).unwrap();
+        file
+    }
+
+    /// [`rich_args`] with --formatted-body-file FILE.
+    pub fn formatted_args(file: &Path) -> SendArgs {
+        let mut args = rich_args();
+        args.formatted_body_file = Some(file.to_owned());
+        args
+    }
+
+    /// The content for [`formatted_args`] with [`GIVEN_HTML`] and
+    /// [`MARKUP_PREFIX`]: MESSAGE keeps its Markdown, the prefix is not
+    /// moved behind its heading, and mention, thread and reply are those of
+    /// [`rich_python_content`].
+    pub fn formatted_content() -> Value {
+        let mut content = rich_python_content();
+        content["body"] =
+            json!("🤖 <ci> ## Deploy\nalice: **done**, see https://github.com/o/r/pull/7");
+        content["formatted_body"] = json!(format!("🤖 &lt;ci&gt; {GIVEN_HTML}"));
+        content
+    }
+
+    /// The content of an m.room.encrypted event CLIENT sent to the room of
+    /// [`room_server`], decrypted with the client's own room key.
+    pub async fn decrypted_content(client: &Client, encrypted: &Value) -> Value {
+        use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
+        use matrix_sdk::ruma::serde::Raw;
+        let event = json!({"type": "m.room.encrypted", "event_id": "$sent:example.org",
+            "sender": "@me:example.org", "origin_server_ts": 1, "content": encrypted});
+        let raw = Raw::<OriginalSyncRoomEncryptedEvent>::from_json_string(event.to_string());
+        let room = client
+            .get_room(&RoomId::parse("!r:example.org").unwrap())
+            .unwrap();
+        let event = room.decrypt_event(&raw.unwrap(), None).await.unwrap();
+        let event: Value = serde_json::from_str(event.raw().json().get()).unwrap();
+        assert_eq!(event["type"], "m.room.message", "{event}");
+        event["content"].clone()
+    }
+
+    #[test]
+    fn formatted_body_file_conflicts_with_plaintext_and_emote() {
+        use clap::Parser;
+        let argv = ["matrix-e2ee-cli", "send", "r", "hi"];
+        let file = ["--formatted-body-file", "f.html"];
+        for other in ["--plaintext", "--emote"] {
+            let err =
+                crate::Cli::try_parse_from([&argv[..], &file, &[other]].concat()).expect_err(other);
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+            assert_eq!(err.exit_code(), 2);
+        }
+        let args = send_args(&[
+            "r",
+            "hi",
+            "--formatted-body-file",
+            "f.html",
+            "--notice",
+            "--trust-unverified-devices",
+            "--json",
+            "--quiet",
+        ]);
+        assert_eq!(
+            args.formatted_body_file.as_deref(),
+            Some(Path::new("f.html"))
+        );
+        assert!(send_args(&["r", "hi"]).formatted_body_file.is_none());
+    }
+
+    #[test]
+    fn given_html_and_message_go_out_unchanged() {
+        let file = html_file(GIVEN_HTML);
+        let request = send_request(&formatted_args(file.path()), Some(MARKUP_PREFIX)).unwrap();
+        assert_eq!(request["op"], FORMATTED_OP);
+        let content = serde_json::to_value(message_content(&request).unwrap()).unwrap();
+        assert_eq!(content, formatted_content());
+
+        // Without a prefix both are the bytes given.
+        let mut args = formatted_args(file.path());
+        args.no_prefix = true;
+        args.notice = true;
+        args.trust_unverified_devices = true;
+        let request = send_request(&args, Some(MARKUP_PREFIX)).unwrap();
+        assert_eq!(request["trust_unverified_devices"], true);
+        let content = serde_json::to_value(message_content(&request).unwrap()).unwrap();
+        assert_eq!(content["msgtype"], "m.notice");
+        assert_eq!(content["body"], args.message);
+        assert_eq!(content["formatted_body"], GIVEN_HTML);
+
+        // HTML equal to the message is sent as formatted_body too, and a
+        // text that opens with the prefix does not get it twice.
+        let file = html_file("🤖 done");
+        let mut args = send_args(&["r", "🤖 done"]);
+        args.formatted_body_file = Some(file.path().to_owned());
+        let request = send_request(&args, Some("🤖")).unwrap();
+        let content = serde_json::to_value(message_content(&request).unwrap()).unwrap();
+        assert_eq!(
+            content,
+            json!({"msgtype": "m.text", "body": "🤖 done",
+                "format": "org.matrix.custom.html", "formatted_body": "🤖 done"})
+        );
+    }
+
+    #[test]
+    fn an_empty_or_unreadable_html_file_gives_no_request() {
+        for (html, reason) in [
+            (&b""[..], "is empty"),
+            (b" \n", "is empty"),
+            (b"<b>\xff</b>", "cannot read"),
+        ] {
+            let file = html_file(html);
+            let err = send_request(&formatted_args(file.path()), None).unwrap_err();
+            let err = format!("{err:#}");
+            assert!(err.contains(reason), "{html:?}: {err}");
+            assert!(err.contains("nothing was sent"), "{html:?}: {err}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("none.html");
+        let err = send_request(&formatted_args(&missing), None).unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("cannot read") && err.contains("none.html"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_html_is_encrypted_in_an_encrypted_room() {
+        let server = room_server(true);
+        let client = server.client("@me:example.org").await;
+        crate::commands::sync_once(&client).await.unwrap();
+        let file = html_file(GIVEN_HTML);
+        let request = send_request(&formatted_args(file.path()), Some(MARKUP_PREFIX)).unwrap();
+        let outcome = execute(&client, &request).await.unwrap();
+        assert!(outcome.encrypted);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        let sent = sends(&server);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].0, "m.room.encrypted");
+        for key in ["body", "formatted_body"] {
+            assert!(sent[0].1.get(key).is_none(), "{:?}", sent[0].1);
+        }
+        assert_eq!(
+            decrypted_content(&client, &sent[0].1).await,
+            formatted_content()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unverified_device_stops_given_html_as_any_message() {
+        use matrix_sdk_base::crypto::OlmMachine;
+        use matrix_sdk_base::crypto::types::requests::AnyOutgoingRequest;
+        // A second device of the account, which nobody verified.
+        let me = UserId::parse("@me:example.org").unwrap();
+        let other = OlmMachine::new(&me, "OTHER".into()).await;
+        let mut keys = Value::Null;
+        for request in other.outgoing_requests().await.unwrap() {
+            if let AnyOutgoingRequest::KeysUpload(upload) = request.request() {
+                keys = serde_json::to_value(upload.device_keys.as_ref().unwrap()).unwrap();
+            }
+        }
+        let server = room_server(true);
+        server.route(
+            "POST",
+            "/_matrix/client/v3/keys/query",
+            200,
+            &json!({"device_keys": {me.as_str(): {"OTHER": keys}}, "failures": {}}).to_string(),
+        );
+        let client = server.client(me.as_str()).await;
+        crate::commands::sync_once(&client).await.unwrap();
+        client
+            .encryption()
+            .request_user_identity(&me)
+            .await
+            .unwrap();
+        let file = html_file(GIVEN_HTML);
+        let refusals = [
+            send_request(&rich_args(), None).unwrap(),
+            send_request(&formatted_args(file.path()), None).unwrap(),
+        ]
+        .map(|request| async {
+            let request = request;
+            execute(&client, &request).await.unwrap_err().to_string()
+        });
+        let [message, given_html] = refusals;
+        let (message, given_html) = (message.await, given_html.await);
+        assert!(
+            message.contains("not verified") && message.contains("OTHER"),
+            "{message}"
+        );
+        assert_eq!(given_html, message);
+        assert!(sends(&server).is_empty(), "{:?}", sends(&server));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_daemon_that_does_not_know_given_html_refuses_it() {
+        use crate::commands::via_daemon_at;
+        use crate::daemon_test_support::FakeDaemon;
+        let file = html_file(GIVEN_HTML);
+        let request = send_request(&formatted_args(file.path()), Some(MARKUP_PREFIX)).unwrap();
+        // What a daemon without the op answers. As a "send" it would render
+        // the body and drop the HTML, hence the op.
+        let fake = FakeDaemon::start(Some(
+            json!({"ok": false, "error": "unknown op: \"send_formatted\""}),
+        ));
+        let err = via_daemon_at::<SendOutcome>(&fake.path, request.clone(), "message")
+            .await
+            .map_err(|err| daemon_refusal(err, &request))
+            .unwrap_err();
+        assert_eq!(fake.received(), request);
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("older than --formatted-body-file"),
+            "{chain}"
+        );
+        assert!(chain.contains("unknown op"), "{chain}");
+        let mut as_send = request.clone();
+        as_send["op"] = json!("send");
+        let rendered = serde_json::to_value(message_content(&as_send).unwrap()).unwrap();
+        assert_ne!(rendered["formatted_body"], request["formatted_body"]);
+        // Another refusal stays as it is.
+        let other = daemon_refusal(anyhow::anyhow!("the server said no"), &request);
+        assert_eq!(format!("{other:#}"), "the server said no");
+    }
+
     #[test]
     fn direct_room_choice_follows_find_direct_room() {
         let direct = json!({"@jane:e": ["!a:e", 5, "!b:e"], "@other:e": ["!c:e"]});
@@ -1171,6 +1475,7 @@ pub(crate) mod tests {
         assert!(message_content(&json!({})).is_err());
         assert!(message_content(&json!({"body": "x", "msgtype": "m.image"})).is_err());
         assert!(message_content(&json!({"body": "x", "mentions": "@a:e"})).is_err());
+        assert!(message_content(&json!({"op": FORMATTED_OP, "body": "x"})).is_err());
     }
 
     #[test]
