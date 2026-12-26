@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.3] - 2026-12-26
+
+A read of several pages keeps what it has when a later request fails.
+
+### Fixed
+
+- `read` and `fetch-keys` return the events they have, with a warning, when a request after the first one fails. In 0.4.2 the command ended with an error and showed nothing. A failed first request stays an error ([#28](https://github.com/lufox-digital/matrix-e2ee-cli/pull/28)).
+- After a scan that ended early, `fetch-keys` no longer says that all messages are decryptable. It names the messages it read only ([#28](https://github.com/lufox-digital/matrix-e2ee-cli/pull/28)).
+
 ## [0.4.2] - 2026-12-26
 
 Reads that go past the event limit of a homeserver, and a send option for the caller's own HTML. `send --formatted-body-file` has not run against a homeserver yet.
@@ -90,6 +99,7 @@ First release: an end-to-end encrypted Matrix command-line client on matrix-sdk 
 - `migrate-nio` (Linux and macOS): takes over the matrix-skill's matrix-nio 0.25.2 device with its keys, sessions and local trust ([#3](https://github.com/netresearch/matrix-e2ee-cli/pull/3)).
 - Release binaries for x86_64 and aarch64 Linux (static musl), aarch64 and x86_64 macOS and x86_64 Windows, with `SHA256SUMS` and build provenance ([#1](https://github.com/netresearch/matrix-e2ee-cli/pull/1)).
 
+[0.4.3]: https://github.com/lufox-digital/matrix-e2ee-cli/releases/tag/v0.4.3
 [0.4.2]: https://github.com/lufox-digital/matrix-e2ee-cli/releases/tag/v0.4.2
 [0.4.1]: https://github.com/lufox-digital/matrix-e2ee-cli/releases/tag/v0.4.1
 [0.4.0]: https://github.com/lufox-digital/matrix-e2ee-cli/releases/tag/v0.4.0
