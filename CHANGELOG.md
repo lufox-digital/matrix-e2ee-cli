@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-12-26
+
+Reads that go past the event limit of a homeserver, and a send option for the caller's own HTML. `send --formatted-body-file` has not run against a homeserver yet.
+
+### Added
+
+- `send --formatted-body-file FILE` sends the HTML in FILE unchanged as `formatted_body`, encrypted like every message. MESSAGE is then the plain text and is not read as Markdown. A watch daemon started from 0.4.1 or earlier refuses the message, and the error asks for a daemon restart ([#26](https://github.com/lufox-digital/matrix-e2ee-cli/pull/26)).
+
+### Fixed
+
+- `read --limit N` and `fetch-keys --limit N` go on with the server's page tokens until they have N events or the start of the history. Synapse returns at most 1000 events for one request, and the rest was missing without a notice. The read stops after 30 seconds, 50 empty pages in a row or a repeated token, returns what it has and prints one warning ([#26](https://github.com/lufox-digital/matrix-e2ee-cli/pull/26)).
+- With `read --request-keys`, a second read that fails or is cut short keeps the messages of the first one ([#26](https://github.com/lufox-digital/matrix-e2ee-cli/pull/26)).
+
 ## [0.4.1] - 2026-12-09
 
 A listing of every member's reactions on an event, so a caller such as the matrix-skill can see who else set a status reaction, and two fixes: `backup-restore` restores the room keys of left rooms, and the data-directory lock is released explicitly. The listing through a running watch daemon has not run against a homeserver yet.
@@ -77,6 +90,7 @@ First release: an end-to-end encrypted Matrix command-line client on matrix-sdk 
 - `migrate-nio` (Linux and macOS): takes over the matrix-skill's matrix-nio 0.25.2 device with its keys, sessions and local trust ([#3](https://github.com/netresearch/matrix-e2ee-cli/pull/3)).
 - Release binaries for x86_64 and aarch64 Linux (static musl), aarch64 and x86_64 macOS and x86_64 Windows, with `SHA256SUMS` and build provenance ([#1](https://github.com/netresearch/matrix-e2ee-cli/pull/1)).
 
+[0.4.2]: https://github.com/lufox-digital/matrix-e2ee-cli/releases/tag/v0.4.2
 [0.4.1]: https://github.com/lufox-digital/matrix-e2ee-cli/releases/tag/v0.4.1
 [0.4.0]: https://github.com/lufox-digital/matrix-e2ee-cli/releases/tag/v0.4.0
 [0.3.0]: https://github.com/netresearch/matrix-e2ee-cli/releases/tag/v0.3.0
