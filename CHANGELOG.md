@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- When an encrypted `send` or `edit` is refused because of devices that are not verified, the message first counts them per homeserver, for example `139 at example.org`. The list of the devices follows at the end.
+
 ## [0.4.3] - 2026-12-26
 
 A read of several pages keeps what it has when a later request fails.

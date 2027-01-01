@@ -21,6 +21,7 @@
 //! [`FORMATTED_OP`]: in a "send", a body that renders to more than its text
 //! replaces the request's `formatted_body` with the HTML rendered from it.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -542,7 +543,8 @@ pub async fn send_guarded(
         let untrusted = untrusted_devices(room).await?;
         if !untrusted.is_empty() {
             bail!(
-                "the room has devices that are not verified, so the {what} was not sent:{} verify them, or pass --trust-unverified-devices to share this {what}'s key with them anyway",
+                "the room has devices that are not verified ({}), so the {what} was not sent. Verify them, or pass --trust-unverified-devices to share this {what}'s key with them anyway. The devices:{}",
+                per_server(untrusted.iter().map(|device| device.user_id())),
                 describe(&untrusted)
             );
         }
@@ -657,6 +659,24 @@ where
             )
         }),
     }
+}
+
+/// "139 at example.org, 2 at other.org", the most first. Whether every device
+/// belongs to one's own server is the usual question before the opt-in, and a
+/// list of all devices in a large room does not answer it at a glance. So the
+/// count stands in front of the list. Errors are printed on one line.
+fn per_server<'a>(users: impl Iterator<Item = &'a UserId>) -> String {
+    let mut counts = BTreeMap::<&str, usize>::new();
+    for user in users {
+        *counts.entry(user.server_name().as_str()).or_default() += 1;
+    }
+    let mut counts: Vec<_> = counts.into_iter().collect();
+    counts.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+    counts
+        .iter()
+        .map(|(server, count)| format!("{count} at {}", term(server)))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn describe(devices: &[Device]) -> String {
@@ -1365,6 +1385,22 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn unverified_devices_are_counted_per_server() {
+        let users = [
+            "@a:z.example",
+            "@b:a.example",
+            "@a:z.example",
+            "@c:z.example",
+            "@d:b.example:8448",
+        ]
+        .map(|user| UserId::parse(user).unwrap());
+        assert_eq!(
+            per_server(users.iter().map(|user| &**user)),
+            "3 at z.example, 1 at a.example, 1 at b.example:8448"
+        );
+    }
+
     #[tokio::test]
     async fn an_unverified_device_stops_given_html_as_any_message() {
         use matrix_sdk_base::crypto::OlmMachine;
@@ -1407,6 +1443,15 @@ pub(crate) mod tests {
             message.contains("not verified") && message.contains("OTHER"),
             "{message}"
         );
+        // The count answers "whose devices are these?" in front of the list,
+        // also in the form in which main prints an error.
+        let printed = crate::text::term(&message);
+        let count = printed.find("not verified (1 at example.org)");
+        assert!(
+            count.is_some() && count < printed.find("OTHER"),
+            "{printed}"
+        );
+        assert!(!printed.contains('\u{FFFD}'), "{printed}");
         assert_eq!(given_html, message);
         assert!(sends(&server).is_empty(), "{:?}", sends(&server));
     }
