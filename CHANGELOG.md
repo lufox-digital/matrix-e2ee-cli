@@ -4,9 +4,13 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## [0.4.4] - 2027-01-01
+
+The refusal for devices that are not verified names their number per homeserver first.
+
 ### Changed
 
-- When an encrypted `send` or `edit` is refused because of devices that are not verified, the message first counts them per homeserver, for example `139 at example.org`. The list of the devices follows at the end.
+- When an encrypted `send` or `edit` is refused because of devices that are not verified, the message first counts them per homeserver, for example `139 at example.org`. The list of the devices follows at the end ([#31](https://github.com/lufox-digital/matrix-e2ee-cli/pull/31)).
 
 ## [0.4.3] - 2026-12-26
 
@@ -105,6 +109,7 @@ First release: an end-to-end encrypted Matrix command-line client on matrix-sdk 
 - `migrate-nio` (Linux and macOS): takes over the matrix-skill's matrix-nio 0.25.2 device with its keys, sessions and local trust ([#3](https://github.com/netresearch/matrix-e2ee-cli/pull/3)).
 - Release binaries for x86_64 and aarch64 Linux (static musl), aarch64 and x86_64 macOS and x86_64 Windows, with `SHA256SUMS` and build provenance ([#1](https://github.com/netresearch/matrix-e2ee-cli/pull/1)).
 
+[0.4.4]: https://github.com/lufox-digital/matrix-e2ee-cli/releases/tag/v0.4.4
 [0.4.3]: https://github.com/lufox-digital/matrix-e2ee-cli/releases/tag/v0.4.3
 [0.4.2]: https://github.com/lufox-digital/matrix-e2ee-cli/releases/tag/v0.4.2
 [0.4.1]: https://github.com/lufox-digital/matrix-e2ee-cli/releases/tag/v0.4.1
